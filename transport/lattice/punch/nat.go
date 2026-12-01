@@ -160,10 +160,11 @@ func Classify(localPort uint16, observations []Observation, config ClassifyConfi
 	last := obs[len(obs)-1]
 	p := Profile{OutsideIP: last.Mapped.Addr()}
 
-	observers := make(map[netip.Addr]struct{})
+	// two ports on one IP suffice: only address-dependent mapping fools it, and that is rare
+	observers := make(map[netip.AddrPort]struct{})
 	portSet := make(map[uint16]struct{})
 	for _, o := range obs {
-		observers[o.Observer.Addr().Unmap()] = struct{}{}
+		observers[netip.AddrPortFrom(o.Observer.Addr().Unmap(), o.Observer.Port())] = struct{}{}
 		portSet[o.Mapped.Port()] = struct{}{}
 		if o.Mapped.Addr() != p.OutsideIP {
 			p.IPVaries = true

@@ -1,0 +1,244 @@
+package node
+
+import (
+	"context"
+	"encoding/binary"
+	"net"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/transport/lattice/hub"
+	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing/common/logger"
+)
+
+type captureHandler struct {
+	access  sync.Mutex
+	packets chan []byte
+	self    wire.Node
+}
+
+func newCapture() *captureHandler { return &captureHandler{packets: make(chan []byte, 64)} }
+
+func (h *captureHandler) DeliverPackets(packets [][]byte) {
+	for _, p := range packets {
+		h.packets <- append([]byte(nil), p...)
+	}
+}
+
+func (h *captureHandler) SelfUpdated(self wire.Node) {
+	h.access.Lock()
+	h.self = self
+	h.access.Unlock()
+}
+
+func (h *captureHandler) expect(t *testing.T, payload string) {
+	t.Helper()
+	select {
+	case p := <-h.packets:
+		if got := string(p[28:]); got != payload {
+			t.Fatalf("got %q, want %q", got, payload)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no packet %q", payload)
+	}
+}
+
+func (h *captureHandler) skipUntil(t *testing.T, payload string) {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case p := <-h.packets:
+			if string(p[28:]) == payload {
+				return
+			}
+		case <-timeout:
+			t.Fatalf("no packet %q", payload)
+		}
+	}
+}
+
+func (h *captureHandler) expectNone(t *testing.T) {
+	t.Helper()
+	select {
+	case p := <-h.packets:
+		t.Fatalf("unexpected packet %q", p[28:])
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func udpPacket(src, dst netip.AddrPort, payload string) []byte {
+	p := make([]byte, 28+len(payload))
+	p[0] = 0x45
+	binary.BigEndian.PutUint16(p[2:], uint16(len(p)))
+	p[8] = 64
+	p[9] = protoUDP
+	copy(p[12:16], src.Addr().AsSlice())
+	copy(p[16:20], dst.Addr().AsSlice())
+	binary.BigEndian.PutUint16(p[20:], src.Port())
+	binary.BigEndian.PutUint16(p[22:], dst.Port())
+	binary.BigEndian.PutUint16(p[24:], uint16(8+len(payload)))
+	copy(p[28:], payload)
+	return p
+}
+
+type mesh struct {
+	t      *testing.T
+	master wire.Key
+	hub    *hub.Hub
+	ids    map[string]wire.ID
+}
+
+func startReflector(t *testing.T, h *hub.Hub) netip.AddrPort {
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		buffer := make([]byte, 1500)
+		for {
+			n, addr, err := conn.ReadFrom(buffer)
+			if err != nil {
+				return
+			}
+			if reply := h.HandleReflect(buffer[:n], addr.(*net.UDPAddr).AddrPort(), time.Now()); reply != nil {
+				conn.WriteTo(reply, addr)
+			}
+		}
+	}()
+	return conn.LocalAddr().(*net.UDPAddr).AddrPort()
+}
+
+func newMesh(t *testing.T, clients map[string]hub.Client, acl []hub.Rule) *mesh {
+	m := &mesh{t: t, ids: make(map[string]wire.ID)}
+	m.master[3] = 42
+	config := hub.Config{Master: m.master, Clients: make(map[wire.ID]hub.Client), ACL: acl}
+	for name, c := range clients {
+		id := wire.NewID()
+		m.ids[name] = id
+		c.Name = name
+		config.Clients[id] = c
+	}
+	var err error
+	if m.hub, err = hub.New(config, logger.NOP()); err != nil {
+		t.Fatal(err)
+	}
+	reflectorA, reflectorB := startReflector(t, m.hub), startReflector(t, m.hub)
+	m.hub.Close()
+	config.Reflectors = []netip.AddrPort{reflectorA, reflectorB}
+	if m.hub, err = hub.New(config, logger.NOP()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.hub.Close)
+	return m
+}
+
+func (m *mesh) join(name string, direct bool, exit string) (*Node, *captureHandler) {
+	h := newCapture()
+	id := m.ids[name]
+	options := Options{
+		Context:  context.Background(),
+		Logger:   testLogger(),
+		ID:       id,
+		Key:      wire.ClientKey(m.master, id),
+		ExitNode: exit,
+		Handler:  h,
+		DialHub: func(ctx context.Context) (net.Conn, error) {
+			server, client := net.Pipe()
+			go m.hub.Serve(ctx, server)
+			return client, nil
+		},
+	}
+	if direct {
+		options.ListenPacket = func(ctx context.Context, port uint16) (net.PacketConn, error) {
+			return net.ListenPacket("udp4", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port).String())
+		}
+		options.LocalAddrs = func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("127.0.0.1")} }
+	}
+	n, err := New(options)
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	if err = n.Start(); err != nil {
+		m.t.Fatal(err)
+	}
+	m.t.Cleanup(func() { n.Close() })
+	return n, h
+}
+
+func host(s string) []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix(s)} }
+
+func ap(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for ", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestRelayThenDirect(t *testing.T) {
+	m := newMesh(t, map[string]hub.Client{
+		"laptop": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
+		"server": {Address: host("100.100.0.2/32"), Tags: []string{"machine"}},
+	}, []hub.Rule{{From: []string{"human"}, To: []string{"machine"}}})
+	laptop, laptopRx := m.join("laptop", true, "")
+	server, serverRx := m.join("server", true, "")
+
+	laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "early")})
+	serverRx.expect(t, "early")
+
+	server.WritePackets([][]byte{udpPacket(ap("100.100.0.2:53"), ap("100.100.0.1:5000"), "reply")})
+	laptopRx.expect(t, "reply")
+
+	server.WritePackets([][]byte{udpPacket(ap("100.100.0.2:22"), ap("100.100.0.1:5001"), "unsolicited")})
+	laptopRx.expectNone(t)
+
+	waitFor(t, "direct tunnel", func() bool {
+		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
+		p := laptop.peerByID(m.ids["server"])
+		return p != nil && p.slots[directPath].Load() != nil
+	})
+	laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "direct")})
+	serverRx.skipUntil(t, "direct")
+	if p := server.peerByID(m.ids["laptop"]); p.slots[directPath].Load() == nil {
+		t.Fatal("server side has no direct tunnel")
+	}
+}
+
+func TestExitNodeAndSpoofing(t *testing.T) {
+	m := newMesh(t, map[string]hub.Client{
+		"phone": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
+		"exit":  {Address: host("100.100.0.2/32"), Tags: []string{"exit"}, Routes: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}},
+		"other": {Address: host("100.100.0.3/32"), Tags: []string{"exit"}, Routes: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}},
+	}, []hub.Rule{{From: []string{"human"}, To: []string{"exit"}}})
+	phone, phoneRx := m.join("phone", false, "exit")
+	exit, exitRx := m.join("exit", false, "")
+	m.join("other", false, "")
+
+	phone.WritePackets([][]byte{udpPacket(ap("100.100.0.1:6000"), ap("1.1.1.1:53"), "query")})
+	exitRx.expect(t, "query")
+	exit.WritePackets([][]byte{udpPacket(ap("1.1.1.1:53"), ap("100.100.0.1:6000"), "answer")})
+	phoneRx.expect(t, "answer")
+
+	forger := phone.peerByID(m.ids["other"])
+	phone.receive(forger, udpPacket(ap("1.1.1.1:53"), ap("100.100.0.1:6000"), "forged"), time.Now())
+	phone.receive(forger, udpPacket(ap("100.100.0.3:53"), ap("100.100.0.1:6000"), "unsolicited"), time.Now())
+	phoneRx.expectNone(t)
+}
+
+func testLogger() logger.ContextLogger {
+	if testing.Verbose() {
+		return log.StdLogger()
+	}
+	return logger.NOP()
+}
