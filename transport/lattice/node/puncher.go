@@ -15,10 +15,7 @@ import (
 	"github.com/sagernet/tailscale/net/stun"
 )
 
-const (
-	reflectInterval   = 20 * time.Second
-	candidateInterval = time.Minute
-)
+const candidateInterval = time.Minute
 
 type socket struct {
 	id        punch.SocketID
@@ -37,37 +34,49 @@ type puncher struct {
 	listen     func(ctx context.Context, port uint16) (net.PacketConn, error)
 	listenPort uint16
 	localAddrs func() []netip.Addr
+	lookup     func(ctx context.Context, host string) ([]netip.Addr, error)
 	config     punch.Config
 	refresh    chan struct{}
 
-	access     sync.Mutex
-	agent      *punch.Agent
-	timer      *time.Timer
-	sockets    map[punch.SocketID]*socket
-	nextSocket punch.SocketID
-	byShort    map[uint32]*peer
-	reflectors []netip.AddrPort
-	mainPort   uint16
-	closed     bool
+	access      sync.Mutex
+	agent       *punch.Agent
+	timer       *time.Timer
+	sockets     map[punch.SocketID]*socket
+	nextSocket  punch.SocketID
+	byShort     map[uint32]*peer
+	stunServers []string
+	stunPending map[stun.TxID]stunRequest
+	mainPort    uint16
+	closed      bool
 }
 
-func newPuncher(n *Node, config punch.Config, listen func(context.Context, uint16) (net.PacketConn, error), port uint16, localAddrs func() []netip.Addr) (*puncher, error) {
+func newPuncher(n *Node, options Options) (*puncher, error) {
+	config := punch.DefaultConfig()
+	if options.Punch != nil {
+		config = *options.Punch
+	}
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	if localAddrs == nil {
-		localAddrs = interfaceAddrs
+	pu := &puncher{
+		node:        n,
+		listen:      options.ListenPacket,
+		listenPort:  options.ListenPort,
+		localAddrs:  options.LocalAddrs,
+		lookup:      options.Lookup,
+		config:      config,
+		refresh:     make(chan struct{}, 1),
+		sockets:     make(map[punch.SocketID]*socket),
+		byShort:     make(map[uint32]*peer),
+		stunPending: make(map[stun.TxID]stunRequest),
 	}
-	return &puncher{
-		node:       n,
-		listen:     listen,
-		listenPort: port,
-		localAddrs: localAddrs,
-		config:     config,
-		refresh:    make(chan struct{}, 1),
-		sockets:    make(map[punch.SocketID]*socket),
-		byShort:    make(map[uint32]*peer),
-	}, nil
+	if pu.localAddrs == nil {
+		pu.localAddrs = interfaceAddrs
+	}
+	if pu.lookup == nil {
+		pu.lookup = defaultLookup
+	}
+	return pu, nil
 }
 
 func (pu *puncher) start() error {
@@ -147,10 +156,7 @@ func addrPortOf(addr net.Addr) netip.AddrPort {
 func (pu *puncher) intercept(id punch.SocketID, b []byte, addr net.Addr) bool {
 	src := addrPortOf(addr)
 	if stun.Is(b) {
-		return false
-	}
-	if wire.IsReflectReply(b) {
-		pu.reflectReply(id, src, b)
+		pu.stunReply(id, src, b)
 		return true
 	}
 	if !punch.MaybeProbe(b) {
@@ -164,19 +170,6 @@ func (pu *puncher) intercept(id punch.SocketID, b []byte, addr net.Addr) bool {
 	consumed := pu.agent.HandlePacket(id, src, b, time.Now())
 	pu.scheduleLocked()
 	return consumed
-}
-
-func (pu *puncher) reflectReply(id punch.SocketID, src netip.AddrPort, b []byte) {
-	mapped, err := wire.OpenReflectReply(pu.node.key, b)
-	if err != nil || id != punch.MainSocket {
-		return
-	}
-	pu.access.Lock()
-	defer pu.access.Unlock()
-	if pu.closed || !slices.Contains(pu.reflectors, src) {
-		return
-	}
-	pu.agent.AddObservation(punch.Observation{Observer: src, Mapped: mapped, At: time.Now()})
 }
 
 func (pu *puncher) tick() {
@@ -196,8 +189,8 @@ func (pu *puncher) scheduleLocked() {
 }
 
 func (pu *puncher) refreshLoop() {
-	reflect := time.NewTicker(reflectInterval)
-	defer reflect.Stop()
+	stunTicker := time.NewTicker(stunInterval)
+	defer stunTicker.Stop()
 	candidates := time.NewTicker(candidateInterval)
 	defer candidates.Stop()
 	pu.updateCandidates()
@@ -205,27 +198,14 @@ func (pu *puncher) refreshLoop() {
 		select {
 		case <-pu.refresh:
 			pu.updateCandidates()
-			pu.sendReflect()
-		case <-reflect.C:
-			pu.sendReflect()
+			pu.sendSTUN()
+		case <-stunTicker.C:
+			pu.sendSTUN()
 		case <-candidates.C:
 			pu.updateCandidates()
 		case <-pu.node.ctx.Done():
 			return
 		}
-	}
-}
-
-func (pu *puncher) sendReflect() {
-	pu.access.Lock()
-	main, reflectors := pu.sockets[punch.MainSocket], slices.Clone(pu.reflectors)
-	pu.access.Unlock()
-	if main == nil {
-		return
-	}
-	request := wire.SealReflectRequest(pu.node.id, pu.node.key)
-	for _, r := range reflectors {
-		main.conn.WriteTo(request, net.UDPAddrFromAddrPort(r))
 	}
 }
 
@@ -266,7 +246,7 @@ func interfaceAddrs() []netip.Addr {
 // netmapUpdated runs under the Node lock.
 func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 	pu.access.Lock()
-	pu.reflectors = slices.Clone(m.Reflectors)
+	pu.stunServers = slices.Clone(m.STUN)
 	clear(pu.byShort)
 	for _, p := range pu.node.peers {
 		pu.byShort[p.id.Short()] = p

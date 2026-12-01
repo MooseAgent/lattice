@@ -5,14 +5,17 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/transport/lattice/hub"
+	"github.com/sagernet/sing-box/transport/lattice/punch"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 	"github.com/sagernet/sing/common/logger"
+	"github.com/sagernet/tailscale/net/stun"
 )
 
 type captureHandler struct {
@@ -93,7 +96,7 @@ type mesh struct {
 	ids    map[string]wire.ID
 }
 
-func startReflector(t *testing.T, h *hub.Hub) netip.AddrPort {
+func startSTUN(t *testing.T) netip.AddrPort {
 	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -106,8 +109,8 @@ func startReflector(t *testing.T, h *hub.Hub) netip.AddrPort {
 			if err != nil {
 				return
 			}
-			if reply := h.HandleReflect(buffer[:n], addr.(*net.UDPAddr).AddrPort(), time.Now()); reply != nil {
-				conn.WriteTo(reply, addr)
+			if tx, err := stun.ParseBindingRequest(buffer[:n]); err == nil {
+				conn.WriteTo(stun.Response(tx, addr.(*net.UDPAddr).AddrPort()), addr)
 			}
 		}
 	}()
@@ -124,13 +127,8 @@ func newMesh(t *testing.T, clients map[string]hub.Client, acl []hub.Rule) *mesh 
 		c.Name = name
 		config.Clients[id] = c
 	}
+	config.STUN = []string{startSTUN(t).String(), startSTUN(t).String()}
 	var err error
-	if m.hub, err = hub.New(config, logger.NOP()); err != nil {
-		t.Fatal(err)
-	}
-	reflectorA, reflectorB := startReflector(t, m.hub), startReflector(t, m.hub)
-	m.hub.Close()
-	config.Reflectors = []netip.AddrPort{reflectorA, reflectorB}
 	if m.hub, err = hub.New(config, logger.NOP()); err != nil {
 		t.Fatal(err)
 	}
@@ -241,4 +239,38 @@ func testLogger() logger.ContextLogger {
 		return log.StdLogger()
 	}
 	return logger.NOP()
+}
+
+func TestSTUNObservations(t *testing.T) {
+	m := newMesh(t, map[string]hub.Client{"solo": {Address: host("100.100.0.1/32")}}, nil)
+	solo, _ := m.join("solo", true, "")
+	pu := solo.punch
+	waitFor(t, "STUN observation", func() bool {
+		pu.access.Lock()
+		defer pu.access.Unlock()
+		return pu.agent.Profile().Easy()
+	})
+	pu.access.Lock()
+	observed := len(pu.agent.Candidates())
+	server := netip.MustParseAddrPort("192.0.2.1:3478")
+	known := stun.NewTxID()
+	pu.stunPending[known] = stunRequest{server: server, sent: time.Now()}
+	pu.access.Unlock()
+
+	mapped := netip.MustParseAddrPort("203.0.113.77:4000")
+	pu.stunReply(punch.MainSocket, server, stun.Response(stun.NewTxID(), mapped))
+	pu.stunReply(punch.MainSocket, netip.MustParseAddrPort("192.0.2.2:3478"), stun.Response(known, mapped))
+	pu.stunReply(punch.MainSocket, server, stun.Request(known))
+	pu.access.Lock()
+	if got := len(pu.agent.Candidates()); got != observed {
+		pu.access.Unlock()
+		t.Fatalf("forged STUN replies changed candidates: %d -> %d", observed, got)
+	}
+	pu.access.Unlock()
+	pu.stunReply(punch.MainSocket, server, stun.Response(known, mapped))
+	pu.access.Lock()
+	defer pu.access.Unlock()
+	if !slices.ContainsFunc(pu.agent.Candidates(), func(c punch.Candidate) bool { return c.Addr == mapped }) {
+		t.Fatal("matching STUN reply ignored")
+	}
 }

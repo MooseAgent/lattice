@@ -63,29 +63,6 @@ func TestHello(t *testing.T) {
 	}
 }
 
-func TestReflect(t *testing.T) {
-	var master Key
-	id := NewID()
-	key := ClientKey(master, id)
-	req := SealReflectRequest(id, key)
-	gotID, gotKey, err := OpenReflectRequest(req, func(i ID) (Key, bool) { return ClientKey(master, i), true })
-	if err != nil || gotID != id || gotKey != key {
-		t.Fatalf("request: %v", err)
-	}
-	observed := netip.MustParseAddrPort("203.0.113.9:40000")
-	reply := SealReflectReply(key, observed)
-	if !IsReflectReply(reply) || IsReflectRequest(reply) {
-		t.Fatal("tags confused")
-	}
-	got, err := OpenReflectReply(key, reply)
-	if err != nil || got != observed {
-		t.Fatalf("reply: %v %v", got, err)
-	}
-	if _, err = OpenReflectReply(ClientKey(master, NewID()), reply); err == nil {
-		t.Fatal("reply opened with wrong key")
-	}
-}
-
 func TestFrames(t *testing.T) {
 	id := NewID()
 	var stream []byte

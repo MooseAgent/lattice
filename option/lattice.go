@@ -13,7 +13,8 @@ type LatticeServerServiceOptions struct {
 	MasterKey string                   `json:"master_key"`
 	Clients   map[string]LatticeClient `json:"clients,omitempty"`
 	ACL       []LatticeACLRule         `json:"acl,omitempty"`
-	Reflect   *LatticeReflectOptions   `json:"reflect,omitempty"`
+	// public STUN servers handed to clients; empty means the client defaults
+	STUNServers badoption.Listable[string] `json:"stun_servers,omitempty"`
 }
 
 type LatticeClient struct {
@@ -27,12 +28,6 @@ type LatticeClient struct {
 type LatticeACLRule struct {
 	From badoption.Listable[string] `json:"from"`
 	To   badoption.Listable[string] `json:"to"`
-}
-
-type LatticeReflectOptions struct {
-	Listen     *badoption.Addr                `json:"listen,omitempty"`
-	ListenPort badoption.Listable[uint16]     `json:"listen_port,omitempty"`
-	Advertise  badoption.Listable[netip.Addr] `json:"advertise"`
 }
 
 type LatticeClientEndpointOptions struct {

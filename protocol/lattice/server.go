@@ -3,8 +3,6 @@ package lattice
 import (
 	"context"
 	"net"
-	"net/netip"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	boxService "github.com/sagernet/sing-box/adapter/service"
@@ -21,8 +19,6 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-var defaultReflectPorts = []uint16{3478, 3479}
-
 func RegisterService(registry *boxService.Registry) {
 	boxService.Register[option.LatticeServerServiceOptions](registry, C.TypeLatticeServer, NewServer)
 }
@@ -35,11 +31,10 @@ type Server struct {
 	listener  *listener.Listener
 	tlsConfig tls.ServerConfig
 	transport adapter.V2RayServerTransport
-	reflect   []*listener.Listener
 }
 
 func NewServer(ctx context.Context, logger log.ContextLogger, tag string, options option.LatticeServerServiceOptions) (adapter.Service, error) {
-	config, reflectListen, err := hubConfig(options)
+	config, err := hubConfig(options)
 	if err != nil {
 		return nil, err
 	}
@@ -72,51 +67,26 @@ func NewServer(ctx context.Context, logger log.ContextLogger, tag string, option
 		Listen:            options.ListenOptions,
 		ConnectionHandler: s,
 	})
-	for _, listen := range reflectListen {
-		s.reflect = append(s.reflect, listener.New(listener.Options{
-			Context: ctx,
-			Logger:  logger,
-			Network: []string{N.NetworkUDP},
-			Listen:  listen,
-		}))
-	}
 	return s, nil
 }
 
-func hubConfig(options option.LatticeServerServiceOptions) (hub.Config, []option.ListenOptions, error) {
+func hubConfig(options option.LatticeServerServiceOptions) (hub.Config, error) {
 	master, err := wire.ParseKey(options.MasterKey)
 	if err != nil {
-		return hub.Config{}, nil, E.Cause(err, "master_key")
+		return hub.Config{}, E.Cause(err, "master_key")
 	}
-	config := hub.Config{Master: master, Clients: make(map[wire.ID]hub.Client, len(options.Clients))}
+	config := hub.Config{Master: master, Clients: make(map[wire.ID]hub.Client, len(options.Clients)), STUN: options.STUNServers}
 	for text, c := range options.Clients {
 		id, err := wire.ParseID(text)
 		if err != nil {
-			return hub.Config{}, nil, E.Cause(err, "clients[", text, "]")
+			return hub.Config{}, E.Cause(err, "clients[", text, "]")
 		}
 		config.Clients[id] = hub.Client{Name: c.Name, Address: c.Address, Tags: c.Tags, Routes: c.Routes, Disabled: c.Disabled}
 	}
 	for _, rule := range options.ACL {
 		config.ACL = append(config.ACL, hub.Rule{From: rule.From, To: rule.To})
 	}
-	if options.Reflect == nil {
-		return config, nil, nil
-	}
-	ports := options.Reflect.ListenPort
-	if len(ports) == 0 {
-		ports = defaultReflectPorts
-	}
-	var listens []option.ListenOptions
-	for _, port := range ports {
-		listens = append(listens, option.ListenOptions{Listen: options.Reflect.Listen, ListenPort: port})
-		for _, addr := range options.Reflect.Advertise {
-			config.Reflectors = append(config.Reflectors, netip.AddrPortFrom(addr, port))
-		}
-	}
-	if len(config.Reflectors) == 0 {
-		return hub.Config{}, nil, E.New("reflect: missing advertise address")
-	}
-	return config, listens, nil
+	return config, nil
 }
 
 func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -129,14 +99,6 @@ func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return err
 		}
 		scope.Add(s.tlsConfig.Close)
-	}
-	for _, l := range s.reflect {
-		conn, err := l.ListenUDP()
-		if err != nil {
-			return E.Cause(err, "listen reflect")
-		}
-		scope.Add(l.Close)
-		go s.serveReflect(conn)
 	}
 	if s.transport == nil {
 		scope.Add(s.listener.Close)
@@ -154,20 +116,6 @@ func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 	}()
 	return nil
-}
-
-func (s *Server) serveReflect(conn net.PacketConn) {
-	buffer := make([]byte, wire.ReflectRequestLen+1)
-	for {
-		n, addr, err := conn.ReadFrom(buffer)
-		if err != nil {
-			return
-		}
-		source := M.SocksaddrFromNet(addr).Unwrap().AddrPort()
-		if reply := s.hub.HandleReflect(buffer[:n], source, time.Now()); reply != nil {
-			conn.WriteTo(reply, addr)
-		}
-	}
 }
 
 func (s *Server) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {

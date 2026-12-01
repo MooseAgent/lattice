@@ -13,6 +13,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
+	"github.com/sagernet/tailscale/net/stun"
 
 	"github.com/stretchr/testify/require"
 )
@@ -27,6 +28,25 @@ func TestLattice(t *testing.T) {
 
 func port(p uint16) string { return strconv.Itoa(int(p)) }
 
+func startSTUNServer(t *testing.T, p uint16) string {
+	conn, err := net.ListenPacket("udp", "127.0.0.1:"+port(p))
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		buffer := make([]byte, 1500)
+		for {
+			n, addr, err := conn.ReadFrom(buffer)
+			if err != nil {
+				return
+			}
+			if tx, err := stun.ParseBindingRequest(buffer[:n]); err == nil {
+				conn.WriteTo(stun.Response(tx, addr.(*net.UDPAddr).AddrPort()), addr)
+			}
+		}
+	}()
+	return conn.LocalAddr().String()
+}
+
 func testLattice(t *testing.T, direct bool) {
 	master := wire.NewKey()
 	laptop, server := wire.NewID(), wire.NewID()
@@ -38,7 +58,7 @@ func testLattice(t *testing.T, direct bool) {
 			"listen_port": `+port(serverPort)+`,
 			"transport": {"type": "ws", "path": "/lattice"},
 			"master_key": "`+master.String()+`",
-			"reflect": {"listen": "127.0.0.1", "listen_port": [`+port(otherPort)+`, `+port(otherClientPort)+`], "advertise": ["127.0.0.1"]},
+			"stun_servers": ["`+startSTUNServer(t, otherPort)+`", "`+startSTUNServer(t, otherClientPort)+`"],
 			"clients": {
 				"`+laptop.String()+`": {"name": "laptop", "address": "100.100.0.1/32", "tags": "human"},
 				"`+server.String()+`": {"name": "server", "address": "100.100.0.2/32", "tags": "machine"}

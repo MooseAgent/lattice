@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -23,10 +22,10 @@ const (
 )
 
 type Hub struct {
-	logger     logger.ContextLogger
-	master     wire.Key
-	reflectors []netip.AddrPort
-	registry   *registry
+	logger   logger.ContextLogger
+	master   wire.Key
+	stun     []string
+	registry *registry
 
 	access   sync.RWMutex
 	sessions map[wire.ID]*session
@@ -66,11 +65,11 @@ func New(config Config, logger logger.ContextLogger) (*Hub, error) {
 		return nil, err
 	}
 	return &Hub{
-		logger:     logger,
-		master:     config.Master,
-		reflectors: slices.Clone(config.Reflectors),
-		registry:   r,
-		sessions:   make(map[wire.ID]*session),
+		logger:   logger,
+		master:   config.Master,
+		stun:     slices.Clone(config.STUN),
+		registry: r,
+		sessions: make(map[wire.ID]*session),
 	}, nil
 }
 
@@ -107,7 +106,7 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 	}
 	conn.SetReadDeadline(time.Time{})
 
-	netmap, err := json.Marshal(h.registry.netmap(h.master, id, h.reflectors))
+	netmap, err := json.Marshal(h.registry.netmap(h.master, id, h.stun))
 	if err != nil {
 		return err
 	}
@@ -203,12 +202,4 @@ func (h *Hub) forward(from *session, frame wire.Frame) {
 	if target := h.peerSession(from, to); target != nil {
 		target.enqueue(wire.AppendFrame(nil, frame.Type, from.id[:], payload))
 	}
-}
-
-func (h *Hub) HandleReflect(request []byte, source netip.AddrPort, now time.Time) []byte {
-	_, key, err := wire.OpenReflectRequest(request, h.registry.key)
-	if err != nil {
-		return nil
-	}
-	return wire.SealReflectReply(key, netip.AddrPortFrom(source.Addr().Unmap(), source.Port()))
 }
