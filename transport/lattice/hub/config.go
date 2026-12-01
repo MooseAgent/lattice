@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -114,7 +115,7 @@ func (r *registry) key(id wire.ID) (wire.Key, bool) {
 	return k, ok
 }
 
-func (r *registry) netmap(master wire.Key, self wire.ID, stun []string) wire.Netmap {
+func (r *registry) netmap(master wire.Key, self wire.ID, stun []string, endpoints map[wire.ID]json.RawMessage) wire.Netmap {
 	c := r.clients[self]
 	m := wire.Netmap{
 		Self:  wire.Node{ID: self, Name: c.Name, Address: c.Address, Routes: c.Routes},
@@ -128,6 +129,7 @@ func (r *registry) netmap(master wire.Key, self wire.ID, stun []string) wire.Net
 		m.Peers = append(m.Peers, wire.Peer{
 			Node:      wire.Node{ID: id, Name: peer.Name, Address: peer.Address, Routes: peer.Routes},
 			PublicKey: wire.NodePublicKey(master, id),
+			Endpoints: endpoints[id],
 			Dial:      r.dial[self][id],
 			Accept:    r.dial[id][self],
 		})

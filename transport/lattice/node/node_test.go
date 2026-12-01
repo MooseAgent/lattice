@@ -142,6 +142,10 @@ func newMeshWith(t *testing.T, clients map[string]hub.Client, acl []hub.Rule, ne
 }
 
 func (m *mesh) join(name string, direct bool, exit string, address ...netip.Prefix) (*Node, *captureHandler) {
+	return m.joinWith(name, direct, exit, address, nil)
+}
+
+func (m *mesh) joinWith(name string, direct bool, exit string, address []netip.Prefix, adjust func(*Options)) (*Node, *captureHandler) {
 	h := newCapture()
 	id := m.ids[name]
 	options := Options{
@@ -163,6 +167,9 @@ func (m *mesh) join(name string, direct bool, exit string, address ...netip.Pref
 			return net.ListenPacket("udp4", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port).String())
 		}
 		options.LocalAddrs = func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("127.0.0.1")} }
+	}
+	if adjust != nil {
+		adjust(&options)
 	}
 	n, err := New(options)
 	if err != nil {
@@ -319,5 +326,82 @@ func TestExitPlaceholderDroppedWhenNotAllowed(t *testing.T) {
 	waitFor(t, "netmap", phone.Ready)
 	if phone.peerByID(m.ids["exit"]) != nil || phone.Routes(netip.MustParseAddr("8.8.8.8")) {
 		t.Fatal("placeholder kept for an exit the ACL does not allow")
+	}
+}
+
+// slowReader passes the first read (the netmap) and holds back the rest.
+type slowReader struct {
+	net.Conn
+	reads int
+	delay time.Duration
+}
+
+func (c *slowReader) Read(b []byte) (int, error) {
+	if c.reads++; c.reads == 2 {
+		time.Sleep(c.delay)
+	}
+	return c.Conn.Read(b)
+}
+
+type recordingConn struct {
+	net.PacketConn
+	access sync.Mutex
+	probes []netip.AddrPort
+}
+
+func (c *recordingConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if _, m, err := punch.Decode(b); err == nil && m.Type == punch.MsgPing {
+		c.access.Lock()
+		c.probes = append(c.probes, addr.(*net.UDPAddr).AddrPort())
+		c.access.Unlock()
+	}
+	return c.PacketConn.WriteTo(b, addr)
+}
+
+func TestPingFromCachedEndpoints(t *testing.T) {
+	m := newMesh(t, map[string]hub.Client{
+		"phone": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
+		"exit":  {Address: host("100.100.0.2/32"), Tags: []string{"exit"}, Routes: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}},
+	}, []hub.Rule{{From: []string{"human"}, To: []string{"exit"}}})
+	// both sides hold back hub frames after the netmap, so neither sees the other's signals
+	// or endpoint updates in time; only the exit endpoints cached in the phone's netmap remain.
+	slowHub := func(o *Options) {
+		dial := o.DialHub
+		o.DialHub = func(ctx context.Context) (net.Conn, error) {
+			conn, err := dial(ctx)
+			return &slowReader{Conn: conn, delay: 2 * time.Second}, err
+		}
+	}
+	exit, _ := m.joinWith("exit", true, "", nil, slowHub)
+	waitFor(t, "exit endpoints", func() bool {
+		exit.punch.access.Lock()
+		defer exit.punch.access.Unlock()
+		return exit.punch.reported.profile.Easy()
+	})
+	exitAddr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), exit.punch.mainPort)
+
+	var main *recordingConn
+	phone, _ := m.joinWith("phone", true, m.ids["exit"].String(), host("100.100.0.1/32"), func(o *Options) {
+		slowHub(o)
+		listen := o.ListenPacket
+		o.ListenPacket = func(ctx context.Context, port uint16) (net.PacketConn, error) {
+			conn, err := listen(ctx, port)
+			if err != nil || main != nil {
+				return conn, err
+			}
+			main = &recordingConn{PacketConn: conn}
+			return main, nil
+		}
+	})
+	waitFor(t, "netmap", phone.Ready)
+	sent := time.Now()
+	phone.WritePackets([][]byte{udpPacket(ap("100.100.0.1:6000"), ap("1.1.1.1:53"), "query")})
+	waitFor(t, "probe to the exit's cached candidate", func() bool {
+		main.access.Lock()
+		defer main.access.Unlock()
+		return slices.Contains(main.probes, exitAddr)
+	})
+	if elapsed := time.Since(sent); elapsed >= time.Second {
+		t.Fatalf("first probe after %v; the CallMeMaybe reply is held back for 2 s", elapsed)
 	}
 }

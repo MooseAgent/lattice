@@ -28,6 +28,8 @@ type hubHandler interface {
 	hubNetmap(m wire.Netmap)
 	hubRelay(from wire.ID, payload []byte)
 	hubSignal(from wire.ID, payload []byte)
+	hubEndpoints(from wire.ID, body []byte)
+	hubConnected()
 }
 
 type hubLink struct {
@@ -67,6 +69,10 @@ func (h *hubLink) enqueue(frame []byte) bool {
 
 func (h *hubLink) sendRelay(to wire.ID, payload []byte) bool {
 	return h.enqueue(wire.AppendFrame(nil, wire.FrameRelay, to[:], payload))
+}
+
+func (h *hubLink) sendEndpoints(body []byte) bool {
+	return h.enqueue(wire.AppendFrame(nil, wire.FrameEndpoints, body))
 }
 
 func (h *hubLink) sendSignal(to wire.ID, payload []byte) bool {
@@ -124,6 +130,7 @@ func (h *hubLink) session(ctx context.Context) error {
 		h.drain()
 	}()
 	go h.writeLoop(sessionCtx, conn)
+	h.handler.hubConnected()
 
 	reader := bufio.NewReader(conn)
 	for {
@@ -148,6 +155,10 @@ func (h *hubLink) session(ctx context.Context) error {
 		case wire.FrameSignal:
 			if from, payload, err := wire.SplitAddressed(frame.Body); err == nil {
 				h.handler.hubSignal(from, payload)
+			}
+		case wire.FrameEndpoints:
+			if from, body, err := wire.SplitAddressed(frame.Body); err == nil {
+				h.handler.hubEndpoints(from, body)
 			}
 		case wire.FramePong:
 			if len(frame.Body) == 8 {

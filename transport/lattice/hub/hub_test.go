@@ -185,3 +185,42 @@ func TestCompileErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestHubEndpointCache(t *testing.T) {
+	a, b, c := wire.NewID(), wire.NewID(), wire.NewID()
+	f := newFixture(t, map[wire.ID]Client{
+		a: {Address: host("100.100.0.1/32"), Tags: []string{"x"}},
+		b: {Address: host("100.100.0.2/32"), Tags: []string{"x"}},
+		c: {Address: host("100.100.0.3/32"), Tags: []string{"x"}},
+	}, []Rule{{From: []string{AnyTag}, To: []string{AnyTag}}})
+	endpointsOf := func(m wire.Netmap, id wire.ID) string {
+		for _, p := range m.Peers {
+			if p.ID == id {
+				return string(p.Endpoints)
+			}
+		}
+		t.Fatalf("peer %s missing", id)
+		return ""
+	}
+	ca, _ := f.connect(a)
+	cb, _ := f.connect(b)
+	report := `{"candidates":[],"profile":{}}`
+	ca.send(wire.FrameEndpoints, []byte(report))
+	frame := cb.read()
+	src, body, _ := wire.SplitAddressed(frame.Body)
+	if frame.Type != wire.FrameEndpoints || src != a || string(body) != report {
+		t.Fatalf("update: %d %s %q", frame.Type, src, body)
+	}
+	if _, m := f.connect(c); endpointsOf(m, a) != report || endpointsOf(m, b) != "" {
+		t.Fatalf("first netmap lacks cached endpoints: %+v", m.Peers)
+	}
+
+	ca.conn.Close()
+	frame = cb.read()
+	if src, body, _ = wire.SplitAddressed(frame.Body); frame.Type != wire.FrameEndpoints || src != a || len(body) != 0 {
+		t.Fatalf("removal: %d %s %q", frame.Type, src, body)
+	}
+	if _, m := f.connect(c); endpointsOf(m, a) != "" {
+		t.Fatal("endpoints kept after disconnect")
+	}
+}

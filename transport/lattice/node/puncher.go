@@ -47,7 +47,10 @@ type puncher struct {
 	stunServers []string
 	stunPending map[stun.TxID]stunRequest
 	mainPort    uint16
-	closed      bool
+
+	reportPending bool
+	reported      endpointReport
+	closed        bool
 }
 
 func newPuncher(n *Node, options Options) (*puncher, error) {
@@ -182,10 +185,12 @@ func (pu *puncher) tick() {
 	pu.scheduleLocked()
 }
 
+// scheduleLocked follows every agent call: rearm the tick and report any local change.
 func (pu *puncher) scheduleLocked() {
 	if next := pu.agent.NextDeadline(); !next.IsZero() {
 		pu.timer.Reset(time.Until(next))
 	}
+	pu.reportSoonLocked()
 }
 
 func (pu *puncher) refreshLoop() {
@@ -221,6 +226,7 @@ func (pu *puncher) updateCandidates() {
 	defer pu.access.Unlock()
 	if !pu.closed {
 		pu.agent.SetLocalCandidates(candidates)
+		pu.reportSoonLocked()
 	}
 }
 
@@ -248,11 +254,18 @@ func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 	pu.access.Lock()
 	pu.stunServers = slices.Clone(m.STUN)
 	clear(pu.byShort)
+	now := time.Now()
 	for _, p := range pu.node.peers {
 		pu.byShort[p.id.Short()] = p
-		if !pu.closed {
-			pu.agent.AddPeer(p.id.Short())
+		if pu.closed {
+			continue
 		}
+		info := p.info.Load()
+		candidates, profile, err := wire.DecodeEndpoints(info.Endpoints, now)
+		if err != nil {
+			pu.node.logger.Debug("bad endpoints for ", describe(info.Node), ": ", err)
+		}
+		pu.agent.SetRemote(p.id.Short(), candidates, profile)
 	}
 	if !pu.closed {
 		for _, p := range removed {
@@ -267,6 +280,7 @@ func (pu *puncher) rebind() {
 	pu.access.Lock()
 	if !pu.closed {
 		pu.agent.ClearObservations()
+		pu.reportSoonLocked()
 	}
 	pu.access.Unlock()
 	pu.refreshNow()
@@ -293,7 +307,7 @@ func (pu *puncher) connect(p *peer, now time.Time) {
 
 func (pu *puncher) signal(from wire.ID, payload []byte) {
 	now := time.Now()
-	s, err := wire.DecodeSignal(payload, now)
+	s, err := wire.DecodeSignal(payload)
 	if err != nil {
 		pu.node.logger.Debug("bad signal from ", from, ": ", err)
 		return
@@ -319,7 +333,7 @@ func (pu *puncher) Signal(short uint32, m punch.Signal) {
 	if !ok {
 		return
 	}
-	payload, err := wire.EncodeSignal(m, time.Now())
+	payload, err := wire.EncodeSignal(m)
 	if err != nil {
 		return
 	}
