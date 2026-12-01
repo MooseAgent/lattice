@@ -58,15 +58,6 @@ func derive(secret []byte, label string, parts ...[]byte) Key {
 
 func ClientKey(master Key, id ID) Key { return derive(master[:], "lattice client v1", id[:]) }
 
-func MeshKey(master Key) Key { return derive(master[:], "lattice mesh v1") }
-
-func PairKey(master Key, a, b ID) Key {
-	if a.Compare(b) > 0 {
-		a, b = b, a
-	}
-	return derive(master[:], "lattice pair v1", a[:], b[:])
-}
-
 func NodeKey(client Key) ed25519.PrivateKey {
 	seed := derive(client[:], "lattice node v1")
 	return ed25519.NewKeyFromSeed(seed[:])

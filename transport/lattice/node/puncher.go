@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/transport/lattice/punch"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/tailscale/net/stun"
 )
 
 const (
@@ -45,7 +46,6 @@ type puncher struct {
 	sockets    map[punch.SocketID]*socket
 	nextSocket punch.SocketID
 	byShort    map[uint32]*peer
-	meshKey    wire.Key
 	reflectors []netip.AddrPort
 	mainPort   uint16
 	closed     bool
@@ -80,7 +80,7 @@ func (pu *puncher) start() error {
 	if addr, ok := main.conn.LocalAddr().(*net.UDPAddr); ok {
 		pu.mainPort = uint16(addr.Port)
 	}
-	pu.agent, err = punch.NewAgent(pu.config, pu, pu, pu.mainPort)
+	pu.agent, err = punch.NewAgent(pu.config, pu.node.id.Short(), pu, pu.mainPort)
 	if err != nil {
 		return err
 	}
@@ -146,6 +146,9 @@ func addrPortOf(addr net.Addr) netip.AddrPort {
 // runs on QUIC's read goroutine for every datagram on a direct socket.
 func (pu *puncher) intercept(id punch.SocketID, b []byte, addr net.Addr) bool {
 	src := addrPortOf(addr)
+	if stun.Is(b) {
+		return false
+	}
 	if wire.IsReflectReply(b) {
 		pu.reflectReply(id, src, b)
 		return true
@@ -263,11 +266,13 @@ func interfaceAddrs() []netip.Addr {
 // netmapUpdated runs under the Node lock.
 func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 	pu.access.Lock()
-	pu.meshKey = m.MeshKey
 	pu.reflectors = slices.Clone(m.Reflectors)
 	clear(pu.byShort)
 	for _, p := range pu.node.peers {
 		pu.byShort[p.id.Short()] = p
+		if !pu.closed {
+			pu.agent.AddPeer(p.id.Short())
+		}
 	}
 	if !pu.closed {
 		for _, p := range removed {
@@ -313,19 +318,6 @@ func (pu *puncher) signal(from wire.ID, envelope wire.SignalEnvelope) {
 	pu.agent.SetRelayRTT(from.Short(), 2*pu.node.hub.RTT())
 	pu.agent.HandleSignal(from.Short(), s, now)
 	pu.scheduleLocked()
-}
-
-func (pu *puncher) LocalID() uint32 { return pu.node.id.Short() }
-
-func (pu *puncher) MeshKey() []byte { return pu.meshKey[:] }
-
-func (pu *puncher) PairKey(short uint32) ([]byte, bool) {
-	p, ok := pu.byShort[short]
-	if !ok {
-		return nil, false
-	}
-	key := p.info.Load().PairKey
-	return key[:], true
 }
 
 func (pu *puncher) SendUDP(id punch.SocketID, dst netip.AddrPort, b []byte, _ int) {

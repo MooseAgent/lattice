@@ -1,23 +1,13 @@
 package punch
 
 import (
-	"crypto/cipher"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"io"
 	"net/netip"
-
-	"golang.org/x/crypto/chacha20poly1305"
-	"golang.org/x/crypto/hkdf"
 )
 
-// wire: [0] random, top 2 bits clear | [1:25] nonce | [25:29] sender^mask |
-// sealed(type, txid, [ip16 port2 if pong], zero pad).
-// top bits clear: never valid QUIC v1 (fixed bit 0x40). STUN also starts 00
-// but has cookie at [4:8]; probes never do.
+// layout: version | magic[4] | type | sender[4] | txid[12] | pong: ip16 port2 | zero pad.
+// version has the top two bits clear, so QUIC v1 (fixed bit 0x40) never accepts a probe.
 type MsgType uint8
 
 const (
@@ -34,131 +24,55 @@ type Message struct {
 type TxID [12]byte
 
 const (
-	headerLen     = 1 + chacha20poly1305.NonceSizeX + 4
-	payloadMinLen = 1 + len(TxID{})
-	addrLen       = 18
-	MinProbeLen   = headerLen + payloadMinLen + chacha20poly1305.Overhead
-	MaxProbeLen   = 1200
-	stunCookie    = 0x2112A442
+	probeVersion = 0x01
+	offMagic     = 1
+	offType      = 5
+	offSender    = 6
+	offTxID      = 10
+	offObserved  = 22
+	MinProbeLen  = 40
+	MaxProbeLen  = 1200
 )
 
-type Keys interface {
-	LocalID() uint32
-	MeshKey() []byte
-	PairKey(peer uint32) ([]byte, bool)
-}
-
-func DerivePairKey(secret []byte, a, b uint32) []byte {
-	lo, hi := min(a, b), max(a, b)
-	var info [len("lattice punch pair v1") + 8]byte
-	n := copy(info[:], "lattice punch pair v1")
-	binary.BigEndian.PutUint32(info[n:], lo)
-	binary.BigEndian.PutUint32(info[n+4:], hi)
-	key := make([]byte, chacha20poly1305.KeySize)
-	if _, err := io.ReadFull(hkdf.New(sha256.New, secret, nil, info[:]), key); err != nil {
-		panic(err)
-	}
-	return key
-}
-
-func IsSTUN(b []byte) bool {
-	return len(b) >= 20 && b[0]&0xC0 == 0 && binary.BigEndian.Uint32(b[4:8]) == stunCookie
-}
-
-func MaybeProbe(b []byte) bool {
-	return len(b) >= MinProbeLen && b[0]&0xC0 == 0 && !IsSTUN(b)
-}
+var probeMagic = [4]byte{'l', 't', 'p', 'b'}
 
 var (
-	errShort   = errors.New("punch: probe too short")
-	errNotOurs = errors.New("punch: not a probe")
-	errNoKey   = errors.New("punch: unknown sender")
-	errAuth    = errors.New("punch: authentication failed")
-	errType    = errors.New("punch: unknown message type")
+	errNotProbe = errors.New("punch: not a probe")
+	errType     = errors.New("punch: unknown message type")
 )
 
-func idMask(meshKey, nonce []byte) uint32 {
-	mac := hmac.New(sha256.New, meshKey)
-	mac.Write(nonce)
-	return binary.BigEndian.Uint32(mac.Sum(nil)[:4])
+func MaybeProbe(b []byte) bool {
+	return len(b) >= MinProbeLen && b[0] == probeVersion && [4]byte(b[offMagic:offType]) == probeMagic
 }
 
-func Encode(keys Keys, peer uint32, m Message, size int, random io.Reader) ([]byte, error) {
-	if random == nil {
-		random = rand.Reader
-	}
-	key, ok := keys.PairKey(peer)
-	if !ok {
-		return nil, errNoKey
-	}
-	aead, err := chacha20poly1305.NewX(key)
-	if err != nil {
-		return nil, err
-	}
-	payloadLen := payloadMinLen
-	if m.Type == MsgPong {
-		payloadLen += addrLen
-	}
-	total := min(max(size, headerLen+payloadLen+aead.Overhead()), MaxProbeLen)
-	out := make([]byte, headerLen, total)
-	for {
-		if _, err := io.ReadFull(random, out[:headerLen-4]); err != nil {
-			return nil, err
-		}
-		out[0] &= 0x3F
-		if binary.BigEndian.Uint32(out[4:8]) != stunCookie {
-			break
-		}
-	}
-	nonce := out[1 : 1+chacha20poly1305.NonceSizeX]
-	binary.BigEndian.PutUint32(out[headerLen-4:], keys.LocalID()^idMask(keys.MeshKey(), nonce))
-
-	payload := make([]byte, total-headerLen-aead.Overhead())
-	payload[0] = byte(m.Type)
-	copy(payload[1:], m.TxID[:])
+// Encode pads to size, clamped to [MinProbeLen, MaxProbeLen].
+func Encode(sender uint32, m Message, size int) []byte {
+	out := make([]byte, min(max(size, MinProbeLen), MaxProbeLen))
+	out[0] = probeVersion
+	copy(out[offMagic:], probeMagic[:])
+	out[offType] = byte(m.Type)
+	binary.BigEndian.PutUint32(out[offSender:], sender)
+	copy(out[offTxID:], m.TxID[:])
 	if m.Type == MsgPong {
 		ip := m.Observed.Addr().As16()
-		copy(payload[payloadMinLen:], ip[:])
-		binary.BigEndian.PutUint16(payload[payloadMinLen+16:], m.Observed.Port())
+		copy(out[offObserved:], ip[:])
+		binary.BigEndian.PutUint16(out[offObserved+16:], m.Observed.Port())
 	}
-	return aead.Seal(out, nonce, payload, out[:headerLen]), nil
+	return out
 }
 
-func Decode(keys Keys, b []byte) (uint32, Message, error) {
-	if len(b) < MinProbeLen {
-		return 0, Message{}, errShort
-	}
+func Decode(b []byte) (uint32, Message, error) {
 	if !MaybeProbe(b) {
-		return 0, Message{}, errNotOurs
+		return 0, Message{}, errNotProbe
 	}
-	nonce := b[1 : 1+chacha20poly1305.NonceSizeX]
-	sender := binary.BigEndian.Uint32(b[headerLen-4:headerLen]) ^ idMask(keys.MeshKey(), nonce)
-	key, ok := keys.PairKey(sender)
-	if !ok {
-		return 0, Message{}, errNoKey
-	}
-	var aead cipher.AEAD
-	aead, err := chacha20poly1305.NewX(key)
-	if err != nil {
-		return 0, Message{}, err
-	}
-	payload, err := aead.Open(nil, nonce, b[headerLen:], b[:headerLen])
-	if err != nil {
-		return 0, Message{}, errAuth
-	}
-	var m Message
-	m.Type = MsgType(payload[0])
-	copy(m.TxID[:], payload[1:payloadMinLen])
+	m := Message{Type: MsgType(b[offType]), TxID: TxID(b[offTxID:offObserved])}
 	switch m.Type {
 	case MsgPing:
 	case MsgPong:
-		if len(payload) < payloadMinLen+addrLen {
-			return 0, Message{}, errShort
-		}
-		ip := netip.AddrFrom16([16]byte(payload[payloadMinLen : payloadMinLen+16])).Unmap()
-		m.Observed = netip.AddrPortFrom(ip, binary.BigEndian.Uint16(payload[payloadMinLen+16:]))
+		ip := netip.AddrFrom16([16]byte(b[offObserved : offObserved+16])).Unmap()
+		m.Observed = netip.AddrPortFrom(ip, binary.BigEndian.Uint16(b[offObserved+16:]))
 	default:
 		return 0, Message{}, errType
 	}
-	return sender, m, nil
+	return binary.BigEndian.Uint32(b[offSender:]), m, nil
 }

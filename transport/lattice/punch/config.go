@@ -99,7 +99,7 @@ func (c Config) Validate() error {
 	case c.BirthdayEnabled && (c.BirthdaySockets < 1 || c.BirthdayMaxProbes < 1 || c.BirthdayRuns < 1 ||
 		!(c.BirthdayTarget > 0 && c.BirthdayTarget < 1)):
 		return errors.New("punch: bad birthday budget")
-	case c.MaxProbeSize > MaxProbeLen:
+	case c.MaxProbeSize < MinProbeLen || c.MaxProbeSize > MaxProbeLen:
 		return errors.New("punch: probe size too large")
 	}
 	return c.Classify.validate()

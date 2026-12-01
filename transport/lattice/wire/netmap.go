@@ -15,7 +15,6 @@ type Node struct {
 type Peer struct {
 	Node
 	PublicKey ed25519.PublicKey `json:"public_key"`
-	PairKey   Key               `json:"pair_key"`
 	// Dial: self may open flows to peer. Accept: peer may open flows to self.
 	Dial   bool `json:"dial,omitempty"`
 	Accept bool `json:"accept,omitempty"`
@@ -24,6 +23,5 @@ type Peer struct {
 type Netmap struct {
 	Self       Node             `json:"self"`
 	Peers      []Peer           `json:"peers"`
-	MeshKey    Key              `json:"mesh_key"`
 	Reflectors []netip.AddrPort `json:"reflectors,omitempty"`
 }
