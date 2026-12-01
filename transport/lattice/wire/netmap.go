@@ -2,6 +2,7 @@ package wire
 
 import (
 	"crypto/ed25519"
+	"encoding/json"
 	"net/netip"
 )
 
@@ -15,6 +16,7 @@ type Node struct {
 type Peer struct {
 	Node
 	PublicKey ed25519.PublicKey `json:"public_key"`
+	Endpoints json.RawMessage   `json:"endpoints,omitempty"`
 	// Dial: self may open flows to peer. Accept: peer may open flows to self.
 	Dial   bool `json:"dial,omitempty"`
 	Accept bool `json:"accept,omitempty"`

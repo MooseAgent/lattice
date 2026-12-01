@@ -55,7 +55,7 @@ func newProbeAgent(t *testing.T, out Output, peers ...uint32) *Agent {
 		t.Fatal(err)
 	}
 	for _, p := range peers {
-		agent.AddPeer(p)
+		agent.SetRemote(p, nil, Profile{})
 	}
 	return agent
 }
@@ -154,5 +154,18 @@ func TestBetterPath(t *testing.T) {
 		if got := betterPath(c.candidate, c.current); got != c.want {
 			t.Errorf("%s: got %v", c.name, got)
 		}
+	}
+}
+
+func TestConnectPingsKnownEndpointsAtOnce(t *testing.T) {
+	out := &recordOutput{}
+	agent := newProbeAgent(t, out)
+	exit := netip.MustParseAddrPort("198.51.100.7:41641")
+	agent.SetRemote(2, []Candidate{{Addr: exit, Kind: KindReflexive}}, Profile{})
+	now := time.Unix(1000, 0)
+	agent.Connect(2, now)
+	agent.Tick(now)
+	if len(out.to) != 1 || out.to[0] != exit {
+		t.Fatalf("pinged %v before any signal reply, want %v", out.to, exit)
 	}
 }

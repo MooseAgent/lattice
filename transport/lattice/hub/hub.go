@@ -28,9 +28,10 @@ type Hub struct {
 	netmapDelay time.Duration
 	registry    *registry
 
-	access   sync.RWMutex
-	sessions map[wire.ID]*session
-	closed   bool
+	access    sync.RWMutex
+	sessions  map[wire.ID]*session
+	endpoints map[wire.ID]json.RawMessage
+	closed    bool
 }
 
 type session struct {
@@ -72,6 +73,7 @@ func New(config Config, logger logger.ContextLogger) (*Hub, error) {
 		netmapDelay: config.NetmapDelay,
 		registry:    r,
 		sessions:    make(map[wire.ID]*session),
+		endpoints:   make(map[wire.ID]json.RawMessage),
 	}, nil
 }
 
@@ -108,17 +110,7 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 	}
 	conn.SetReadDeadline(time.Time{})
 
-	netmap, err := json.Marshal(h.registry.netmap(h.master, id, h.stun))
-	if err != nil {
-		return err
-	}
 	s := &session{id: id, conn: conn, send: make(chan []byte, sendQueue), done: make(chan struct{})}
-	netmapFrame := wire.AppendFrame(nil, wire.FrameNetmap, netmap)
-	if h.netmapDelay > 0 {
-		time.AfterFunc(h.netmapDelay, func() { s.enqueue(netmapFrame) })
-	} else {
-		s.send <- netmapFrame
-	}
 	if !h.register(s) {
 		return net.ErrClosed
 	}
@@ -135,6 +127,10 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 		switch frame.Type {
 		case wire.FrameRelay, wire.FrameSignal:
 			h.forward(s, frame)
+		case wire.FrameEndpoints:
+			if len(frame.Body) <= wire.MaxEndpointsSize {
+				h.setEndpoints(s.id, frame.Body)
+			}
 		case wire.FramePing:
 			s.enqueue(wire.AppendFrame(nil, wire.FramePong, frame.Body))
 		}
@@ -153,6 +149,7 @@ func (h *Hub) reject(conn net.Conn, reason string) {
 	conn.Write(wire.AppendFrame(nil, wire.FrameReject, []byte(reason)))
 }
 
+// the netmap is built and queued under the lock, so no endpoint update can slip past it.
 func (h *Hub) register(s *session) bool {
 	h.access.Lock()
 	if h.closed {
@@ -161,6 +158,13 @@ func (h *Hub) register(s *session) bool {
 	}
 	old := h.sessions[s.id]
 	h.sessions[s.id] = s
+	netmap, _ := json.Marshal(h.registry.netmap(h.master, s.id, h.stun, h.endpoints))
+	frame := wire.AppendFrame(nil, wire.FrameNetmap, netmap)
+	if h.netmapDelay > 0 {
+		time.AfterFunc(h.netmapDelay, func() { s.enqueue(frame) })
+	} else {
+		s.send <- frame
+	}
 	h.access.Unlock()
 	if old != nil {
 		old.close()
@@ -172,9 +176,31 @@ func (h *Hub) unregister(s *session) {
 	h.access.Lock()
 	if h.sessions[s.id] == s {
 		delete(h.sessions, s.id)
+		if _, ok := h.endpoints[s.id]; ok {
+			delete(h.endpoints, s.id)
+			h.broadcastLocked(s.id, wire.AppendFrame(nil, wire.FrameEndpoints, s.id[:]))
+		}
 	}
 	h.access.Unlock()
 	s.close()
+}
+
+func (h *Hub) setEndpoints(id wire.ID, body []byte) {
+	h.access.Lock()
+	defer h.access.Unlock()
+	if h.closed {
+		return
+	}
+	h.endpoints[id] = body
+	h.broadcastLocked(id, wire.AppendFrame(nil, wire.FrameEndpoints, id[:], body))
+}
+
+func (h *Hub) broadcastLocked(from wire.ID, frame []byte) {
+	for id, s := range h.sessions {
+		if h.registry.related(from, id) {
+			s.enqueue(frame)
+		}
+	}
 }
 
 func (h *Hub) writeLoop(s *session) {

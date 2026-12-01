@@ -28,11 +28,10 @@ type Path struct {
 
 func (p Path) Valid() bool { return p.Addr.IsValid() }
 
+// Signal starts or answers an attempt; endpoints travel separately through SetRemote.
 type Signal struct {
-	Attempt    int
-	Reply      bool
-	Candidates []Candidate
-	Profile    Profile
+	Attempt int
+	Reply   bool
 }
 
 type Stage uint8
@@ -234,17 +233,27 @@ func (a *Agent) Candidates() []Candidate {
 	return sortCandidates(out)
 }
 
-// AddPeer admits a peer; probes and calls for unknown peers are ignored.
-func (a *Agent) AddPeer(id uint32) {
-	if _, ok := a.peers[id]; ok || id == a.localID {
+// SetRemote admits a peer and replaces what it reported about its endpoints.
+// Probes and calls for peers never set are ignored.
+func (a *Agent) SetRemote(id uint32, candidates []Candidate, profile Profile) {
+	if id == a.localID {
 		return
 	}
-	a.peers[id] = &peer{
-		id:       id,
-		lastPing: make(map[sendKey]time.Time),
-		primed:   make(map[netip.AddrPort]struct{}),
-		state:    &idle{},
+	p, ok := a.peers[id]
+	if !ok {
+		p = &peer{
+			id:       id,
+			lastPing: make(map[sendKey]time.Time),
+			primed:   make(map[netip.AddrPort]struct{}),
+			state:    &idle{},
+		}
+		a.peers[id] = p
 	}
+	p.profile = profile
+	if p.profile.Validate() != nil {
+		p.profile = Profile{}
+	}
+	a.mergeRemote(p, candidates)
 }
 
 func (a *Agent) RemovePeer(peerID uint32) {
@@ -337,12 +346,7 @@ func (a *Agent) startAttempt(p *peer, attempt int, now time.Time) {
 }
 
 func (a *Agent) sendCallMeMaybe(p *peer, reply bool) {
-	a.out.Signal(p.id, Signal{
-		Attempt:    p.attempt,
-		Reply:      reply,
-		Candidates: a.Candidates(),
-		Profile:    a.profile,
-	})
+	a.out.Signal(p.id, Signal{Attempt: p.attempt, Reply: reply})
 }
 
 func (a *Agent) HandleSignal(peerID uint32, m Signal, now time.Time) {
@@ -350,11 +354,6 @@ func (a *Agent) HandleSignal(peerID uint32, m Signal, now time.Time) {
 	if !ok {
 		return
 	}
-	p.profile = m.Profile
-	if p.profile.Validate() != nil {
-		p.profile = Profile{}
-	}
-	a.mergeRemote(p, m.Candidates)
 	switch p.state.(type) {
 	case *direct:
 	case *punching:
@@ -379,7 +378,7 @@ func (a *Agent) mergeRemote(p *peer, candidates []Candidate) {
 	keep := slices.DeleteFunc(p.remote, func(c Candidate) bool {
 		return c.Kind != KindLearned && c.Kind != KindPredicted
 	})
-	p.remote = sortCandidates(append(keep, candidates...))
+	p.remote = sortCandidates(append(keep, slices.Clone(candidates)...))
 	if len(p.remote) > a.config.MaxCandidates {
 		p.remote = p.remote[:a.config.MaxCandidates]
 	}

@@ -10,8 +10,11 @@ import (
 )
 
 type signalJSON struct {
-	Attempt    int             `json:"attempt"`
-	Reply      bool            `json:"reply,omitempty"`
+	Attempt int  `json:"attempt"`
+	Reply   bool `json:"reply,omitempty"`
+}
+
+type endpointsJSON struct {
 	Candidates []candidateJSON `json:"candidates"`
 	Profile    profileJSON     `json:"profile"`
 }
@@ -42,14 +45,31 @@ type profileJSON struct {
 	Lifetime  time.Duration     `json:"lifetime,omitempty"`
 }
 
-const MaxCandidates = 64
+const (
+	MaxCandidates    = 64
+	MaxEndpointsSize = 8 << 10
+)
 
-func EncodeSignal(s punch.Signal, now time.Time) ([]byte, error) {
-	out := signalJSON{Attempt: s.Attempt, Reply: s.Reply}
-	for _, c := range s.Candidates[:min(len(s.Candidates), MaxCandidates)] {
+func EncodeSignal(s punch.Signal) ([]byte, error) {
+	return json.Marshal(signalJSON{Attempt: s.Attempt, Reply: s.Reply})
+}
+
+func DecodeSignal(b []byte) (punch.Signal, error) {
+	var in signalJSON
+	if err := json.Unmarshal(b, &in); err != nil {
+		return punch.Signal{}, err
+	}
+	if in.Attempt < 0 {
+		return punch.Signal{}, errors.New("lattice: bad signal")
+	}
+	return punch.Signal{Attempt: in.Attempt, Reply: in.Reply}, nil
+}
+
+func EncodeEndpoints(candidates []punch.Candidate, p punch.Profile, now time.Time) ([]byte, error) {
+	var out endpointsJSON
+	for _, c := range candidates[:min(len(candidates), MaxCandidates)] {
 		out.Candidates = append(out.Candidates, candidateJSON{Addr: c.Addr, Kind: c.Kind})
 	}
-	p := s.Profile
 	out.Profile = profileJSON{Filtering: p.Filtering, Outside: p.OutsideIP, IPVaries: p.IPVaries, Lifetime: p.Lifetime}
 	switch m := p.Mapping.(type) {
 	case punch.Independent:
@@ -67,33 +87,40 @@ func EncodeSignal(s punch.Signal, now time.Time) ([]byte, error) {
 	return json.Marshal(out)
 }
 
-func DecodeSignal(b []byte, now time.Time) (punch.Signal, error) {
-	var in signalJSON
+// empty input means the peer's endpoints are unknown.
+func DecodeEndpoints(b []byte, now time.Time) ([]punch.Candidate, punch.Profile, error) {
+	if len(b) == 0 {
+		return nil, punch.Profile{}, nil
+	}
+	if len(b) > MaxEndpointsSize {
+		return nil, punch.Profile{}, errors.New("lattice: endpoints too large")
+	}
+	var in endpointsJSON
 	if err := json.Unmarshal(b, &in); err != nil {
-		return punch.Signal{}, err
+		return nil, punch.Profile{}, err
 	}
-	if len(in.Candidates) > MaxCandidates || in.Attempt < 0 {
-		return punch.Signal{}, errors.New("lattice: bad signal")
+	if len(in.Candidates) > MaxCandidates {
+		return nil, punch.Profile{}, errors.New("lattice: too many candidates")
 	}
-	s := punch.Signal{Attempt: in.Attempt, Reply: in.Reply}
+	var candidates []punch.Candidate
 	for _, c := range in.Candidates {
-		s.Candidates = append(s.Candidates, punch.Candidate{Addr: c.Addr, Kind: c.Kind})
+		candidates = append(candidates, punch.Candidate{Addr: c.Addr, Kind: c.Kind})
 	}
 	p := in.Profile
-	s.Profile = punch.Profile{Filtering: p.Filtering, OutsideIP: p.Outside, IPVaries: p.IPVaries, Lifetime: p.Lifetime}
+	profile := punch.Profile{Filtering: p.Filtering, OutsideIP: p.Outside, IPVaries: p.IPVaries, Lifetime: p.Lifetime}
 	switch p.Mapping {
 	case "":
 	case mappingIndependent:
-		s.Profile.Mapping = punch.Independent{Preserved: p.Preserved}
+		profile.Mapping = punch.Independent{Preserved: p.Preserved}
 	case mappingSequential:
-		s.Profile.Mapping = punch.Dependent{Ports: punch.Sequential{Last: p.Last, At: now.Add(-p.Age), Rate: p.Rate}}
+		profile.Mapping = punch.Dependent{Ports: punch.Sequential{Last: p.Last, At: now.Add(-p.Age), Rate: p.Rate}}
 	case mappingRandom:
-		s.Profile.Mapping = punch.Dependent{Ports: punch.Random{Low: p.Low, Size: p.Size}}
+		profile.Mapping = punch.Dependent{Ports: punch.Random{Low: p.Low, Size: p.Size}}
 	default:
-		return punch.Signal{}, errors.New("lattice: unknown mapping")
+		return nil, punch.Profile{}, errors.New("lattice: unknown mapping")
 	}
-	if err := s.Profile.Validate(); err != nil {
-		return punch.Signal{}, err
+	if err := profile.Validate(); err != nil {
+		return nil, punch.Profile{}, err
 	}
-	return s, nil
+	return candidates, profile, nil
 }
