@@ -137,10 +137,10 @@ type peer struct {
 }
 
 type Agent struct {
-	config Config
-	keys   Keys
-	out    Output
-	rng    *rand.Rand
+	config  Config
+	localID uint32
+	out     Output
+	rng     *rand.Rand
 
 	localPort    uint16
 	local        []Candidate
@@ -149,11 +149,12 @@ type Agent struct {
 
 	peers    map[uint32]*peer
 	sent     map[TxID]sentPing
+	answered map[TxID]time.Time
 	queue    probeQueue
 	lastSend time.Time
 }
 
-func NewAgent(config Config, keys Keys, out Output, localPort uint16) (*Agent, error) {
+func NewAgent(config Config, localID uint32, out Output, localPort uint16) (*Agent, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
@@ -166,12 +167,13 @@ func NewAgent(config Config, keys Keys, out Output, localPort uint16) (*Agent, e
 	}
 	return &Agent{
 		config:    config,
-		keys:      keys,
+		localID:   localID,
 		out:       out,
 		rng:       r,
 		localPort: localPort,
 		peers:     make(map[uint32]*peer),
 		sent:      make(map[TxID]sentPing),
+		answered:  make(map[TxID]time.Time),
 		queue:     newProbeQueue(config.MaxQueue),
 	}, nil
 }
@@ -198,7 +200,9 @@ func (a *Agent) SetFiltering(f FilterClass) { a.profile.Filtering = f }
 func (a *Agent) SetLifetime(d time.Duration) { a.profile.Lifetime = d }
 
 func (a *Agent) SetRelayRTT(peerID uint32, rtt time.Duration) {
-	a.peer(peerID).relayRTT = rtt
+	if p, ok := a.peers[peerID]; ok {
+		p.relayRTT = rtt
+	}
 }
 
 func (a *Agent) Candidates() []Candidate {
@@ -212,18 +216,17 @@ func (a *Agent) Candidates() []Candidate {
 	return sortCandidates(out)
 }
 
-func (a *Agent) peer(id uint32) *peer {
-	p, ok := a.peers[id]
-	if !ok {
-		p = &peer{
-			id:       id,
-			lastPing: make(map[sendKey]time.Time),
-			primed:   make(map[netip.AddrPort]struct{}),
-			state:    &idle{},
-		}
-		a.peers[id] = p
+// AddPeer admits a peer; probes and calls for unknown peers are ignored.
+func (a *Agent) AddPeer(id uint32) {
+	if _, ok := a.peers[id]; ok || id == a.localID {
+		return
 	}
-	return p
+	a.peers[id] = &peer{
+		id:       id,
+		lastPing: make(map[sendKey]time.Time),
+		primed:   make(map[netip.AddrPort]struct{}),
+		state:    &idle{},
+	}
 }
 
 func (a *Agent) RemovePeer(peerID uint32) {
@@ -255,7 +258,10 @@ func (a *Agent) Close() {
 }
 
 func (a *Agent) Connect(peerID uint32, now time.Time) {
-	p := a.peer(peerID)
+	p, ok := a.peers[peerID]
+	if !ok {
+		return
+	}
 	a.NoteActivity(peerID, now)
 	s, ok := p.state.(*idle)
 	if !ok || now.Before(s.retryAt) {
@@ -269,7 +275,10 @@ func (a *Agent) Connect(peerID uint32, now time.Time) {
 }
 
 func (a *Agent) NoteActivity(peerID uint32, now time.Time) {
-	p := a.peer(peerID)
+	p, ok := a.peers[peerID]
+	if !ok {
+		return
+	}
 	p.lastActivity = now
 	if s, ok := p.state.(*direct); ok && s.nextHeartbeat.IsZero() {
 		s.nextHeartbeat = now
@@ -297,7 +306,7 @@ func (a *Agent) startAttempt(p *peer, attempt int, now time.Time) {
 	delay := time.Duration(0)
 	// odd attempt: lower ID sends first, higher waits RTT/2 so bursts cross; even swaps
 	lowerFirst := attempt%2 == 1
-	if (a.keys.LocalID() < p.id) != lowerFirst {
+	if (a.localID < p.id) != lowerFirst {
 		delay = p.relayRTT / 2
 	}
 	next := now.Add(delay)
@@ -319,7 +328,10 @@ func (a *Agent) sendCallMeMaybe(p *peer, reply bool) {
 }
 
 func (a *Agent) HandleSignal(peerID uint32, m Signal, now time.Time) {
-	p := a.peer(peerID)
+	p, ok := a.peers[peerID]
+	if !ok {
+		return
+	}
 	p.profile = m.Profile
 	if p.profile.Validate() != nil {
 		p.profile = Profile{}
@@ -363,27 +375,34 @@ func (a *Agent) HandlePacket(socket SocketID, src netip.AddrPort, b []byte, now 
 	if !MaybeProbe(b) {
 		return false
 	}
-	sender, m, err := Decode(a.keys, b)
+	sender, m, err := Decode(b)
 	if err != nil {
+		return true
+	}
+	p, ok := a.peers[sender]
+	if !ok {
 		return true
 	}
 	switch m.Type {
 	case MsgPing:
-		a.handlePing(sender, socket, src, m, now)
+		a.handlePing(p, socket, src, m, len(b), now)
 	case MsgPong:
-		a.handlePong(sender, socket, src, m, now)
+		a.handlePong(p, socket, src, m, now)
 	}
 	return true
 }
 
-func (a *Agent) handlePing(sender uint32, socket SocketID, src netip.AddrPort, m Message, now time.Time) {
-	p := a.peer(sender)
+func (a *Agent) handlePing(p *peer, socket SocketID, src netip.AddrPort, m Message, size int, now time.Time) {
+	if _, dup := a.answered[m.TxID]; dup || len(a.answered) >= a.config.MaxQueue {
+		return
+	}
+	a.answered[m.TxID] = now
 	// on endpoint-dependent NAT, src is a mapping no observer could report
 	known := slices.ContainsFunc(p.remote, func(c Candidate) bool { return c.Addr == src })
 	if !known && len(p.remote) < a.config.MaxCandidates {
 		p.remote = append(p.remote, Candidate{Addr: src, Kind: KindLearned})
 	}
-	a.sendNow(sender, socket, src, Message{Type: MsgPong, TxID: m.TxID, Observed: src}, 0)
+	a.sendNow(socket, src, Message{Type: MsgPong, TxID: m.TxID, Observed: src}, size, 0)
 	// triggered check, RFC 8445 7.3.1.4
 	if s, ok := p.state.(*direct); ok && s.path.socket == socket && s.path.addr == src {
 		return
@@ -392,19 +411,18 @@ func (a *Agent) handlePing(sender uint32, socket SocketID, src netip.AddrPort, m
 	if s, ok := p.state.(*punching); ok && s.spray != nil || socket != MainSocket {
 		stage = StageBirthday
 	}
-	a.queue.push(queued{peer: sender, socket: socket, to: src, stage: stage}, true)
+	a.queue.push(queued{peer: p.id, socket: socket, to: src, stage: stage}, true)
 }
 
-func (a *Agent) handlePong(sender uint32, socket SocketID, src netip.AddrPort, m Message, now time.Time) {
+func (a *Agent) handlePong(p *peer, socket SocketID, src netip.AddrPort, m Message, now time.Time) {
 	sp, ok := a.sent[m.TxID]
-	if !ok || sp.peer != sender || sp.socket != socket {
+	if !ok || sp.peer != p.id || sp.socket != socket || sp.to != src {
 		return
 	}
 	delete(a.sent, m.TxID)
 	if socket == MainSocket && m.Observed.IsValid() && publicAddr(src.Addr()) {
 		a.AddObservation(Observation{Observer: src, Mapped: m.Observed, At: now})
 	}
-	p := a.peer(sender)
 	q := pathQuality{socket: socket, addr: sp.to, rtt: now.Sub(sp.at)}
 	switch s := p.state.(type) {
 	case *direct:
@@ -471,17 +489,13 @@ func (a *Agent) pingCandidates(p *peer, now time.Time, force bool) {
 
 func (a *Agent) probeSize() int {
 	if a.config.MaxProbeSize <= MinProbeLen {
-		return 0
+		return MinProbeLen
 	}
 	return MinProbeLen + a.rng.IntN(a.config.MaxProbeSize-MinProbeLen+1)
 }
 
-func (a *Agent) sendNow(peerID uint32, socket SocketID, to netip.AddrPort, m Message, ttl int) {
-	b, err := Encode(a.keys, peerID, m, a.probeSize(), a.config.Random)
-	if err != nil {
-		return
-	}
-	a.out.SendUDP(socket, to, b, ttl)
+func (a *Agent) sendNow(socket SocketID, to netip.AddrPort, m Message, size, ttl int) {
+	a.out.SendUDP(socket, to, Encode(a.localID, m, size), ttl)
 }
 
 func (a *Agent) sendPing(q queued, now time.Time) {
@@ -490,10 +504,15 @@ func (a *Agent) sendPing(q queued, now time.Time) {
 		return
 	}
 	a.sent[tx] = sentPing{peer: q.peer, socket: q.socket, to: q.to, at: now, stage: q.stage}
-	a.sendNow(q.peer, q.socket, q.to, Message{Type: MsgPing, TxID: tx}, q.ttl)
+	a.sendNow(q.socket, q.to, Message{Type: MsgPing, TxID: tx}, a.probeSize(), q.ttl)
 }
 
 func (a *Agent) Tick(now time.Time) {
+	for tx, at := range a.answered {
+		if now.Sub(at) >= a.config.PingTimeout {
+			delete(a.answered, tx)
+		}
+	}
 	for tx, sp := range a.sent {
 		if now.Sub(sp.at) >= a.config.PingTimeout {
 			delete(a.sent, tx)

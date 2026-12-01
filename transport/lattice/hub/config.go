@@ -112,7 +112,6 @@ func (r *registry) netmap(master wire.Key, self wire.ID, reflectors []netip.Addr
 	c := r.clients[self]
 	m := wire.Netmap{
 		Self:       wire.Node{ID: self, Name: c.Name, Address: c.Address, Routes: c.Routes},
-		MeshKey:    wire.MeshKey(master),
 		Reflectors: reflectors,
 		Peers:      []wire.Peer{},
 	}
@@ -123,7 +122,6 @@ func (r *registry) netmap(master wire.Key, self wire.ID, reflectors []netip.Addr
 		m.Peers = append(m.Peers, wire.Peer{
 			Node:      wire.Node{ID: id, Name: peer.Name, Address: peer.Address, Routes: peer.Routes},
 			PublicKey: wire.NodePublicKey(master, id),
-			PairKey:   wire.PairKey(master, self, id),
 			Dial:      r.dial[self][id],
 			Accept:    r.dial[id][self],
 		})

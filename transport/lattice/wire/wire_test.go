@@ -34,9 +34,6 @@ func TestKeyDerivation(t *testing.T) {
 	if ClientKey(master, a) == ClientKey(master, b) {
 		t.Fatal("client keys collide")
 	}
-	if PairKey(master, a, b) != PairKey(master, b, a) {
-		t.Fatal("pair key depends on order")
-	}
 	if !NodePublicKey(master, a).Equal(NodeKey(ClientKey(master, a)).Public()) {
 		t.Fatal("hub and client disagree on node key")
 	}
