@@ -192,7 +192,6 @@ func (h *eventHeap) Pop() any {
 
 type simNode struct {
 	sim        *sim
-	noVouch    bool
 	id         uint32
 	ip         netip.Addr
 	nat        *simNAT
@@ -318,9 +317,6 @@ func (n *simNode) receive(port uint16, src netip.AddrPort, b []byte) {
 func (n *simNode) Signal(peer uint32, m Signal) {
 	s := n.sim
 	from := n.id
-	if !n.noVouch {
-		m.Vouched = []netip.Addr{n.outsideIP()}
-	}
 	s.at(s.relayDelay, func() {
 		for _, other := range s.nodes {
 			if other.id == peer {
@@ -328,13 +324,6 @@ func (n *simNode) Signal(peer uint32, m Signal) {
 			}
 		}
 	})
-}
-
-func (n *simNode) outsideIP() netip.Addr {
-	if n.nat != nil {
-		return n.nat.outside
-	}
-	return n.ip
 }
 
 func (n *simNode) OpenSockets(count int) []SocketID {
@@ -599,23 +588,46 @@ func TestPathMaintenance(t *testing.T) {
 	}
 }
 
-func TestUnvouchedSprayTarget(t *testing.T) {
+func TestRebindClearsRemoteProfile(t *testing.T) {
 	block := symmetric("203.0.113.2", allocRandom)
 	block.blockLow, block.blockSize = 20480, 1024
 	s := newSim(t, 3)
 	config := DefaultConfig()
 	a := s.addNode(1, "10.0.1.2", cone("203.0.113.1", FilterAddressPortDependent), config)
 	b := s.addNode(2, "10.0.2.2", block, config)
-	b.noVouch = true
 	s.observe(a, observers...)
 	s.observe(b, observers...)
+	b.agent.ClearObservations()
 	a.agent.SetRelayRTT(2, 2*s.relayDelay)
 	b.agent.SetRelayRTT(1, 2*s.relayDelay)
 	a.agent.Connect(2, s.now)
 	b.agent.NoteActivity(1, s.now)
 	s.run(20 * time.Second)
-	if a.packets > 300 {
-		t.Fatalf("easy side sprayed %d probes at an outside IP the hub never vouched for", a.packets)
+	if p := a.agent.peers[2].profile; p != (Profile{}) {
+		t.Fatalf("remote profile after rebind: %+v", p)
+	}
+	if a.packets > 300 || len(b.sockets) > 1 {
+		t.Fatalf("sprayed after rebind: easy side %d probes, hard side %d sockets", a.packets, len(b.sockets))
+	}
+	if _, stage := a.agent.Path(2); stage == StagePredicted || stage == StageBirthday {
+		t.Fatalf("stage %v", stage)
+	}
+}
+
+func TestObservationsExpire(t *testing.T) {
+	agent := newProbeAgent(t, nopOutput{}, 2)
+	now := time.Unix(1000, 0)
+	agent.AddObservation(Observation{Observer: netip.MustParseAddrPort("192.0.2.1:3478"), Mapped: netip.MustParseAddrPort("203.0.113.1:41641"), At: now})
+	agent.AddObservation(Observation{Observer: netip.MustParseAddrPort("192.0.2.2:3478"), Mapped: netip.MustParseAddrPort("203.0.113.1:41641"), At: now})
+	if !agent.Profile().Easy() {
+		t.Fatal("not classified")
+	}
+	if next := agent.NextDeadline(); next.After(now.Add(DefaultConfig().ObservationTTL)) {
+		t.Fatalf("no wakeup for expiry: %v", next)
+	}
+	agent.Tick(now.Add(DefaultConfig().ObservationTTL))
+	if agent.Profile().OutsideIP.IsValid() {
+		t.Fatal("outside IP kept without confirmation")
 	}
 }
 

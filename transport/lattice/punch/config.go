@@ -25,7 +25,9 @@ type Config struct {
 	Upgrade       time.Duration
 	GoodEnough    time.Duration
 	Idle          time.Duration
-	PingTimeout   time.Duration
+
+	ObservationTTL time.Duration
+	PingTimeout    time.Duration
 
 	PredictLimit int
 
@@ -63,6 +65,7 @@ func DefaultConfig() Config {
 		Upgrade:           time.Minute,
 		GoodEnough:        5 * time.Millisecond,
 		Idle:              45 * time.Second,
+		ObservationTTL:    time.Minute,
 		PingTimeout:       5 * time.Second,
 		PredictLimit:      32,
 		BirthdaySockets:   256,
@@ -82,7 +85,7 @@ func DefaultConfig() Config {
 func (c Config) Validate() error {
 	positive := []time.Duration{
 		c.BurstInterval, c.PaceInterval, c.GlobalSpacing, c.AttemptTimeout, c.RetryAfter,
-		c.TrustDuration, c.Heartbeat, c.Upgrade, c.Idle, c.PingTimeout, c.BirthdayInterval,
+		c.TrustDuration, c.Heartbeat, c.Upgrade, c.Idle, c.PingTimeout, c.BirthdayInterval, c.ObservationTTL,
 	}
 	for _, d := range positive {
 		if d <= 0 {

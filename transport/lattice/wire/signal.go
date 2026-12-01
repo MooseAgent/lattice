@@ -9,12 +9,6 @@ import (
 	"github.com/sagernet/sing-box/transport/lattice/punch"
 )
 
-// hub overwrites Vouched with the sender's reflected outside IPs.
-type SignalEnvelope struct {
-	Vouched []netip.Addr    `json:"vouched,omitempty"`
-	Signal  json.RawMessage `json:"signal"`
-}
-
 type signalJSON struct {
 	Attempt    int             `json:"attempt"`
 	Reply      bool            `json:"reply,omitempty"`
