@@ -65,6 +65,8 @@ type Node struct {
 	early      sync.Mutex
 	earlyQueue [][]byte
 	mapped     atomic.Bool
+	// address and exit ID known from config: send before the netmap
+	fastStart bool
 
 	access   sync.Mutex
 	netmap   wire.Netmap
@@ -97,8 +99,17 @@ func New(options Options) (*Node, error) {
 		peers:   make(map[wire.ID]*peer),
 	}
 	n.self.Store(&wire.Node{ID: options.ID, Address: options.Address})
-	n.routes.Store(&routeTable{})
-	n.byID.Store(&map[wire.ID]*peer{})
+	if exit, err := wire.ParseID(options.ExitNode); err == nil && exit != options.ID && len(options.Address) > 0 {
+		n.fastStart = true
+		n.exitPeer = newPeer(n, wire.Peer{
+			Node: wire.Node{ID: exit, Routes: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}},
+			Dial: true,
+		})
+		n.peers[exit] = n.exitPeer
+	}
+	n.routes.Store(n.buildRoutes())
+	byID := maps.Clone(n.peers)
+	n.byID.Store(&byID)
 	n.hub = newHubLink(n, n, options.DialHub)
 	if options.ListenPacket != nil {
 		if n.punch, err = newPuncher(n, options); err != nil {
@@ -225,18 +236,25 @@ func describe(node wire.Node) string {
 	return node.ID.String()
 }
 
+// exit_node is an ID, or a name that is only known once the netmap arrives.
 func (n *Node) resolveExit() *peer {
 	if n.exit == "" {
 		return nil
 	}
+	id, err := wire.ParseID(n.exit)
+	byID := err == nil
 	for _, p := range n.peers {
 		info := p.info.Load()
-		if info.Dial && (info.Name == n.exit || info.ID.String() == n.exit) {
-			if !slices.ContainsFunc(info.Routes, func(r netip.Prefix) bool { return r.Bits() == 0 }) {
-				n.logger.Warn("exit node ", n.exit, " advertises no default route")
-			}
-			return p
+		if !info.Dial || byID && info.ID != id || !byID && info.Name != n.exit {
+			continue
 		}
+		if !slices.ContainsFunc(info.Routes, func(r netip.Prefix) bool { return r.Bits() == 0 }) {
+			n.logger.Warn("exit node ", n.exit, " advertises no default route")
+		}
+		if !byID && n.exitPeer != p {
+			n.logger.Info("exit node ", n.exit, " is ", info.ID, "; use the ID in exit_node to skip the netmap wait")
+		}
+		return p
 	}
 	n.logger.Warn("exit node ", n.exit, " is not a peer this client may dial")
 	return nil
@@ -300,7 +318,7 @@ func (n *Node) peerByID(id wire.ID) *peer {
 
 // WritePackets routes IP packets from the local stack to peers.
 func (n *Node) WritePackets(packets [][]byte) {
-	if !n.mapped.Load() && n.queueEarly(packets) {
+	if !n.fastStart && !n.mapped.Load() && n.queueEarly(packets) {
 		return
 	}
 	now := time.Now()

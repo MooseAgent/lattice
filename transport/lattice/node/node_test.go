@@ -118,6 +118,10 @@ func startSTUN(t *testing.T) netip.AddrPort {
 }
 
 func newMesh(t *testing.T, clients map[string]hub.Client, acl []hub.Rule) *mesh {
+	return newMeshWith(t, clients, acl, 0)
+}
+
+func newMeshWith(t *testing.T, clients map[string]hub.Client, acl []hub.Rule, netmapDelay time.Duration) *mesh {
 	m := &mesh{t: t, ids: make(map[string]wire.ID)}
 	m.master[3] = 42
 	config := hub.Config{Master: m.master, Clients: make(map[wire.ID]hub.Client), ACL: acl}
@@ -128,6 +132,7 @@ func newMesh(t *testing.T, clients map[string]hub.Client, acl []hub.Rule) *mesh 
 		config.Clients[id] = c
 	}
 	config.STUN = []string{startSTUN(t).String(), startSTUN(t).String()}
+	config.NetmapDelay = netmapDelay
 	var err error
 	if m.hub, err = hub.New(config, logger.NOP()); err != nil {
 		t.Fatal(err)
@@ -136,7 +141,7 @@ func newMesh(t *testing.T, clients map[string]hub.Client, acl []hub.Rule) *mesh 
 	return m
 }
 
-func (m *mesh) join(name string, direct bool, exit string) (*Node, *captureHandler) {
+func (m *mesh) join(name string, direct bool, exit string, address ...netip.Prefix) (*Node, *captureHandler) {
 	h := newCapture()
 	id := m.ids[name]
 	options := Options{
@@ -145,6 +150,7 @@ func (m *mesh) join(name string, direct bool, exit string) (*Node, *captureHandl
 		ID:       id,
 		Key:      wire.ClientKey(m.master, id),
 		ExitNode: exit,
+		Address:  address,
 		Handler:  h,
 		DialHub: func(ctx context.Context) (net.Conn, error) {
 			server, client := net.Pipe()
@@ -274,5 +280,44 @@ func TestSTUNObservations(t *testing.T) {
 	defer pu.access.Unlock()
 	if !slices.ContainsFunc(pu.agent.Candidates(), func(c punch.Candidate) bool { return c.Addr == mapped }) {
 		t.Fatal("matching STUN reply ignored")
+	}
+}
+
+func TestExitBeforeNetmap(t *testing.T) {
+	m := newMeshWith(t, map[string]hub.Client{
+		"phone": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
+		"exit":  {Address: host("100.100.0.2/32"), Tags: []string{"exit"}, Routes: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}},
+	}, []hub.Rule{{From: []string{"human"}, To: []string{"exit"}}}, 2*time.Second)
+	exit, exitRx := m.join("exit", false, "")
+	waitFor(t, "exit in mesh", exit.Ready)
+	go func() {
+		for packet := range exitRx.packets {
+			flow, _ := parseFlow(packet)
+			exit.WritePackets([][]byte{udpPacket(flow.dst, flow.src, "answer")})
+		}
+	}()
+
+	start := time.Now()
+	phone, phoneRx := m.join("phone", false, m.ids["exit"].String(), host("100.100.0.1/32")...)
+	phone.WritePackets([][]byte{udpPacket(ap("100.100.0.1:6000"), ap("1.1.1.1:53"), "query")})
+	phoneRx.expect(t, "answer")
+	if elapsed := time.Since(start); elapsed > time.Second || phone.Ready() {
+		t.Fatalf("reply after %v, netmap seen: %v", elapsed, phone.Ready())
+	}
+	waitFor(t, "netmap", phone.Ready)
+	if p := phone.peerByID(m.ids["exit"]); p == nil || phone.exitPeer != p || p.info.Load().PublicKey == nil {
+		t.Fatal("placeholder exit not replaced by the netmap entry")
+	}
+}
+
+func TestExitPlaceholderDroppedWhenNotAllowed(t *testing.T) {
+	m := newMesh(t, map[string]hub.Client{
+		"phone": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
+		"exit":  {Address: host("100.100.0.2/32"), Tags: []string{"exit"}},
+	}, nil)
+	phone, _ := m.join("phone", false, m.ids["exit"].String(), host("100.100.0.1/32")...)
+	waitFor(t, "netmap", phone.Ready)
+	if phone.peerByID(m.ids["exit"]) != nil || phone.Routes(netip.MustParseAddr("8.8.8.8")) {
+		t.Fatal("placeholder kept for an exit the ACL does not allow")
 	}
 }
