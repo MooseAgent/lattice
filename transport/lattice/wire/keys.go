@@ -2,6 +2,7 @@ package wire
 
 import (
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -13,6 +14,12 @@ import (
 const KeySize = 32
 
 type Key [KeySize]byte
+
+func NewKey() Key {
+	var k Key
+	rand.Read(k[:])
+	return k
+}
 
 func ParseKey(s string) (Key, error) {
 	var k Key

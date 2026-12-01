@@ -156,6 +156,14 @@ func (n *Node) goroutine(f func()) {
 	n.wg.Go(f)
 }
 
+// Rebind reconnects the hub and re-learns local and reflexive addresses after a network change.
+func (n *Node) Rebind() {
+	n.hub.reset()
+	if n.punch != nil {
+		n.punch.rebind()
+	}
+}
+
 func (n *Node) Self() wire.Node { return *n.self.Load() }
 
 func (n *Node) Ready() bool { return n.mapped.Load() }

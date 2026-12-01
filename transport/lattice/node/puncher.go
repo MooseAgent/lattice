@@ -201,6 +201,7 @@ func (pu *puncher) refreshLoop() {
 	for {
 		select {
 		case <-pu.refresh:
+			pu.updateCandidates()
 			pu.sendReflect()
 		case <-reflect.C:
 			pu.sendReflect()
@@ -274,6 +275,10 @@ func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 		}
 	}
 	pu.access.Unlock()
+	pu.rebind()
+}
+
+func (pu *puncher) rebind() {
 	select {
 	case pu.refresh <- struct{}{}:
 	default:
