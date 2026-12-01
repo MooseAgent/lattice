@@ -25,6 +25,7 @@ import (
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing-box/protocol/http"
+	"github.com/sagernet/sing-box/protocol/lattice"
 	"github.com/sagernet/sing-box/protocol/masque"
 	"github.com/sagernet/sing-box/protocol/mixed"
 	"github.com/sagernet/sing-box/protocol/naive"
@@ -118,6 +119,7 @@ func EndpointRegistry() *endpoint.Registry {
 	registerOpenVPNEndpoints(registry)
 	masque.RegisterEndpoint(registry)
 	registerTailscaleEndpoint(registry)
+	lattice.RegisterEndpoint(registry)
 
 	return registry
 }
@@ -153,6 +155,7 @@ func ServiceRegistry() *service.Registry {
 
 	registerQUICServices(registry)
 	registerDERPService(registry)
+	lattice.RegisterService(registry)
 	registerCCMService(registry)
 	registerOCMService(registry)
 	registerOOMKillerService(registry)
