@@ -295,6 +295,18 @@ func (n *Node) hubRelay(from wire.ID, packet []byte) {
 	}
 }
 
+func (n *Node) hubEndpoints(from wire.ID, body []byte) {
+	if n.punch != nil {
+		n.punch.endpoints(from, body)
+	}
+}
+
+func (n *Node) hubConnected() {
+	if n.punch != nil {
+		n.punch.report(true)
+	}
+}
+
 func (n *Node) hubSignal(from wire.ID, payload []byte) {
 	if n.punch != nil {
 		n.punch.signal(from, payload)

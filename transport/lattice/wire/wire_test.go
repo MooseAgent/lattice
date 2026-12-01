@@ -86,7 +86,7 @@ func TestFrames(t *testing.T) {
 	}
 }
 
-func TestSignalRoundTrip(t *testing.T) {
+func TestEndpointsRoundTrip(t *testing.T) {
 	sent := time.Unix(1_700_000_000, 0)
 	outside := netip.MustParseAddr("203.0.113.4")
 	profiles := []punch.Profile{
@@ -95,16 +95,14 @@ func TestSignalRoundTrip(t *testing.T) {
 		{Mapping: punch.Dependent{Ports: punch.Random{Low: 20480, Size: 1024}}, OutsideIP: outside},
 		{Mapping: punch.Dependent{Ports: punch.Sequential{Last: 30000, At: sent.Add(-time.Second), Rate: 12}}, OutsideIP: outside},
 	}
+	candidates := []punch.Candidate{{Addr: netip.MustParseAddrPort("192.168.1.2:41641"), Kind: punch.KindLocal}}
 	for i, p := range profiles {
-		s := punch.Signal{Attempt: 2, Reply: true, Profile: p, Candidates: []punch.Candidate{
-			{Addr: netip.MustParseAddrPort("192.168.1.2:41641"), Kind: punch.KindLocal},
-		}}
-		b, err := EncodeSignal(s, sent)
+		b, err := EncodeEndpoints(candidates, p, sent)
 		if err != nil {
 			t.Fatal(err)
 		}
 		received := sent.Add(time.Hour)
-		got, err := DecodeSignal(b, received)
+		gotCandidates, got, err := DecodeEndpoints(b, received)
 		if err != nil {
 			t.Fatalf("case %d: %v", i, err)
 		}
@@ -114,11 +112,27 @@ func TestSignalRoundTrip(t *testing.T) {
 				p.Mapping = punch.Dependent{Ports: want}
 			}
 		}
-		if got.Profile != p || got.Attempt != 2 || !got.Reply || len(got.Candidates) != 1 {
-			t.Fatalf("case %d: got %+v", i, got)
+		if got != p || len(gotCandidates) != 1 || gotCandidates[0] != candidates[0] {
+			t.Fatalf("case %d: got %+v %+v", i, gotCandidates, got)
 		}
 	}
-	if _, err := DecodeSignal([]byte(`{"profile":{"mapping":"random","low":20000,"size":1000,"outside":"203.0.113.4"}}`), sent); err == nil {
+	if c, p, err := DecodeEndpoints(nil, sent); err != nil || c != nil || p != (punch.Profile{}) {
+		t.Fatal("empty endpoints not treated as unknown")
+	}
+	if _, _, err := DecodeEndpoints([]byte(`{"profile":{"mapping":"random","low":20000,"size":1000,"outside":"203.0.113.4"}}`), sent); err == nil {
 		t.Fatal("invalid profile accepted")
+	}
+}
+
+func TestSignalRoundTrip(t *testing.T) {
+	b, err := EncodeSignal(punch.Signal{Attempt: 3, Reply: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := DecodeSignal(b); err != nil || got != (punch.Signal{Attempt: 3, Reply: true}) {
+		t.Fatalf("got %+v %v", got, err)
+	}
+	if _, err = DecodeSignal([]byte(`{"attempt":-1}`)); err == nil {
+		t.Fatal("negative attempt accepted")
 	}
 }

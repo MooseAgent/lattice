@@ -17,6 +17,8 @@ const (
 	FrameSignal
 	FramePing
 	FramePong
+	// client to hub: endpoints JSON; hub to client: source ID | endpoints JSON, empty when gone
+	FrameEndpoints
 )
 
 const MaxFrameSize = 1 << 20

@@ -248,8 +248,8 @@ func (s *sim) addNode(id uint32, ip string, nat *natConfig, config Config) *simN
 	}
 	n.agent = agent
 	for _, other := range s.nodes {
-		agent.AddPeer(other.id)
-		other.agent.AddPeer(id)
+		agent.SetRemote(other.id, nil, Profile{})
+		other.agent.SetRemote(id, nil, Profile{})
 	}
 	s.nodes = append(s.nodes, n)
 	return n
@@ -314,12 +314,15 @@ func (n *simNode) receive(port uint16, src netip.AddrPort, b []byte) {
 	}
 }
 
+// the hub's endpoint cache is modeled as a fresh report riding along each signal.
 func (n *simNode) Signal(peer uint32, m Signal) {
 	s := n.sim
 	from := n.id
+	candidates, profile := n.agent.Candidates(), n.agent.Profile()
 	s.at(s.relayDelay, func() {
 		for _, other := range s.nodes {
 			if other.id == peer {
+				other.agent.SetRemote(from, candidates, profile)
 				other.agent.HandleSignal(from, m, s.now)
 			}
 		}
