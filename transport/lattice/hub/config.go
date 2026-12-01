@@ -26,10 +26,10 @@ type Rule struct {
 const AnyTag = "*"
 
 type Config struct {
-	Master     wire.Key
-	Clients    map[wire.ID]Client
-	ACL        []Rule
-	Reflectors []netip.AddrPort
+	Master  wire.Key
+	Clients map[wire.ID]Client
+	ACL     []Rule
+	STUN    []string
 }
 
 type registry struct {
@@ -108,12 +108,12 @@ func (r *registry) key(id wire.ID) (wire.Key, bool) {
 	return k, ok
 }
 
-func (r *registry) netmap(master wire.Key, self wire.ID, reflectors []netip.AddrPort) wire.Netmap {
+func (r *registry) netmap(master wire.Key, self wire.ID, stun []string) wire.Netmap {
 	c := r.clients[self]
 	m := wire.Netmap{
-		Self:       wire.Node{ID: self, Name: c.Name, Address: c.Address, Routes: c.Routes},
-		Reflectors: reflectors,
-		Peers:      []wire.Peer{},
+		Self:  wire.Node{ID: self, Name: c.Name, Address: c.Address, Routes: c.Routes},
+		STUN:  stun,
+		Peers: []wire.Peer{},
 	}
 	for id, peer := range r.clients {
 		if !r.related(self, id) {

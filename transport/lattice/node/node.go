@@ -37,6 +37,7 @@ type Options struct {
 	ListenPacket func(ctx context.Context, port uint16) (net.PacketConn, error)
 	ListenPort   uint16
 	LocalAddrs   func() []netip.Addr
+	Lookup       func(ctx context.Context, host string) ([]netip.Addr, error)
 	Handler      Handler
 	Punch        *punch.Config
 }
@@ -104,12 +105,7 @@ func New(options Options) (*Node, error) {
 	n.relay = newRelayConn(options.ID, n.hub.sendRelay)
 	n.relayTransport = &quic.Transport{Conn: n.relay}
 	if options.ListenPacket != nil {
-		config := punch.DefaultConfig()
-		if options.Punch != nil {
-			config = *options.Punch
-		}
-		n.punch, err = newPuncher(n, config, options.ListenPacket, options.ListenPort, options.LocalAddrs)
-		if err != nil {
+		if n.punch, err = newPuncher(n, options); err != nil {
 			cancel()
 			return nil, err
 		}
