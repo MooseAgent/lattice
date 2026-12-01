@@ -36,6 +36,13 @@ type hubLink struct {
 	outbox  chan []byte
 	rtt     atomic.Int64
 	up      atomic.Bool
+	conn    atomic.Pointer[net.Conn]
+}
+
+func (h *hubLink) reset() {
+	if conn := h.conn.Load(); conn != nil {
+		(*conn).Close()
+	}
 }
 
 func newHubLink(node *Node, handler hubHandler, dial func(context.Context) (net.Conn, error)) *hubLink {
@@ -104,6 +111,8 @@ func (h *hubLink) session(ctx context.Context) error {
 		return E.Cause(err, "dial")
 	}
 	defer conn.Close()
+	h.conn.Store(&conn)
+	defer h.conn.Store(nil)
 	conn.SetWriteDeadline(time.Now().Add(hubWriteTimeout))
 	if _, err = conn.Write(wire.AppendFrame(nil, wire.FrameHello, wire.SealHello(h.node.id, h.node.key))); err != nil {
 		return E.Cause(err, "hello")
