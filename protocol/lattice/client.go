@@ -79,6 +79,9 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if err != nil {
 		return nil, err
 	}
+	if hubLinkInClear(options) {
+		logger.Warn("hub link uses no TLS: relayed packets and the hello are sent in clear, and the hello can be replayed")
+	}
 	e := &ClientEndpoint{
 		Adapter:   endpoint.NewAdapterWithDialerOptions(C.TypeLatticeClient, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
 		ctx:       ctx,
@@ -173,6 +176,17 @@ func newHubDialer(ctx context.Context, logger log.ContextLogger, options option.
 		}
 		return tlsConn, nil
 	}, nil
+}
+
+func hubLinkInClear(options option.LatticeClientEndpointOptions) bool {
+	if options.TLS != nil && options.TLS.Enabled || options.Transport != nil && options.Transport.Type == C.V2RayTransportTypeQUIC {
+		return false
+	}
+	server := options.ServerOptions.Build()
+	if server.IsDomain() {
+		return server.Fqdn != "localhost"
+	}
+	return !server.Addr.IsLoopback()
 }
 
 // direct sockets bypass detour: hole punching needs real UDP.
