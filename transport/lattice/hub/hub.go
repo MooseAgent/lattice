@@ -22,10 +22,11 @@ const (
 )
 
 type Hub struct {
-	logger   logger.ContextLogger
-	master   wire.Key
-	stun     []string
-	registry *registry
+	logger      logger.ContextLogger
+	master      wire.Key
+	stun        []string
+	netmapDelay time.Duration
+	registry    *registry
 
 	access   sync.RWMutex
 	sessions map[wire.ID]*session
@@ -65,11 +66,12 @@ func New(config Config, logger logger.ContextLogger) (*Hub, error) {
 		return nil, err
 	}
 	return &Hub{
-		logger:   logger,
-		master:   config.Master,
-		stun:     slices.Clone(config.STUN),
-		registry: r,
-		sessions: make(map[wire.ID]*session),
+		logger:      logger,
+		master:      config.Master,
+		stun:        slices.Clone(config.STUN),
+		netmapDelay: config.NetmapDelay,
+		registry:    r,
+		sessions:    make(map[wire.ID]*session),
 	}, nil
 }
 
@@ -111,7 +113,12 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 		return err
 	}
 	s := &session{id: id, conn: conn, send: make(chan []byte, sendQueue), done: make(chan struct{})}
-	s.send <- wire.AppendFrame(nil, wire.FrameNetmap, netmap)
+	netmapFrame := wire.AppendFrame(nil, wire.FrameNetmap, netmap)
+	if h.netmapDelay > 0 {
+		time.AfterFunc(h.netmapDelay, func() { s.enqueue(netmapFrame) })
+	} else {
+		s.send <- netmapFrame
+	}
 	if !h.register(s) {
 		return net.ErrClosed
 	}

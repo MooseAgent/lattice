@@ -176,6 +176,7 @@ func TestCompileErrors(t *testing.T) {
 		"short clash":  {Clients: map[wire.ID]Client{id: {Address: host("100.100.0.1/32")}, twin: {Address: host("100.100.0.2/32")}}},
 		"shared addr":  {Clients: map[wire.ID]Client{id: {Address: host("100.100.0.1/32")}, wire.NewID(): {Address: host("100.100.0.1/32")}}},
 		"bad route":    {Clients: map[wire.ID]Client{id: {Address: host("100.100.0.1/32"), Routes: []netip.Prefix{netip.MustParsePrefix("10.0.0.1/8")}}}},
+		"ID as name":   {Clients: map[wire.ID]Client{id: {Name: wire.NewID().String(), Address: host("100.100.0.1/32")}}},
 		"empty acl to": {Clients: map[wire.ID]Client{id: {Address: host("100.100.0.1/32")}}, ACL: []Rule{{From: []string{"a"}}}},
 	}
 	for name, config := range cases {

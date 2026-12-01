@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 )
@@ -30,6 +31,8 @@ type Config struct {
 	Clients map[wire.ID]Client
 	ACL     []Rule
 	STUN    []string
+	// tests only: hold back the first netmap to exercise clients that start without it
+	NetmapDelay time.Duration
 }
 
 type registry struct {
@@ -54,6 +57,9 @@ func compile(c Config) (*registry, error) {
 			return nil, fmt.Errorf("clients %s and %s share a 32-bit prefix; issue a new ID", id, other)
 		}
 		shorts[id.Short()] = id
+		if _, err := wire.ParseID(client.Name); err == nil {
+			return nil, fmt.Errorf("client %s: name %q has the form of an ID", id, client.Name)
+		}
 		if len(client.Address) == 0 {
 			return nil, fmt.Errorf("client %s: missing address", id)
 		}
