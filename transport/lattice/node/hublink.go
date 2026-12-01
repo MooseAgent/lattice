@@ -26,7 +26,7 @@ const (
 type hubHandler interface {
 	hubNetmap(m wire.Netmap)
 	hubRelay(from wire.ID, payload []byte)
-	hubSignal(from wire.ID, envelope wire.SignalEnvelope)
+	hubSignal(from wire.ID, payload []byte)
 }
 
 type hubLink struct {
@@ -67,11 +67,7 @@ func (h *hubLink) sendRelay(to wire.ID, payload []byte) bool {
 	return h.enqueue(wire.AppendFrame(nil, wire.FrameRelay, to[:], payload))
 }
 
-func (h *hubLink) sendSignal(to wire.ID, envelope wire.SignalEnvelope) bool {
-	payload, err := json.Marshal(envelope)
-	if err != nil {
-		return false
-	}
+func (h *hubLink) sendSignal(to wire.ID, payload []byte) bool {
 	return h.enqueue(wire.AppendFrame(nil, wire.FrameSignal, to[:], payload))
 }
 
@@ -146,10 +142,8 @@ func (h *hubLink) session(ctx context.Context) error {
 				h.handler.hubRelay(from, payload)
 			}
 		case wire.FrameSignal:
-			from, payload, err := wire.SplitAddressed(frame.Body)
-			var envelope wire.SignalEnvelope
-			if err == nil && json.Unmarshal(payload, &envelope) == nil {
-				h.handler.hubSignal(from, envelope)
+			if from, payload, err := wire.SplitAddressed(frame.Body); err == nil {
+				h.handler.hubSignal(from, payload)
 			}
 		case wire.FramePong:
 			if len(frame.Body) == 8 {

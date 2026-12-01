@@ -125,7 +125,7 @@ func TestHubRelayAndACL(t *testing.T) {
 	}
 }
 
-func TestHubSignalVouching(t *testing.T) {
+func TestHubForwardsSignalsOpaquely(t *testing.T) {
 	a, b := wire.NewID(), wire.NewID()
 	f := newFixture(t, map[wire.ID]Client{
 		a: {Address: host("100.100.0.1/32"), Tags: []string{"x"}},
@@ -133,26 +133,11 @@ func TestHubSignalVouching(t *testing.T) {
 	}, []Rule{{From: []string{AnyTag}, To: []string{AnyTag}}})
 	ca, _ := f.connect(a)
 	cb, _ := f.connect(b)
-
-	outside := netip.MustParseAddrPort("203.0.113.5:40000")
-	reply := f.hub.HandleReflect(wire.SealReflectRequest(a, wire.ClientKey(f.master, a)), outside, time.Now())
-	if got, err := wire.OpenReflectReply(wire.ClientKey(f.master, a), reply); err != nil || got != outside {
-		t.Fatalf("reflect: %v %v", got, err)
-	}
-	if f.hub.HandleReflect(wire.SealReflectRequest(a, wire.ClientKey(f.master, b)), outside, time.Now()) != nil {
-		t.Fatal("reflect with wrong key answered")
-	}
-
-	forged, _ := json.Marshal(wire.SignalEnvelope{Vouched: []netip.Addr{netip.MustParseAddr("192.0.2.66")}, Signal: json.RawMessage(`{}`)})
-	ca.send(wire.FrameSignal, b[:], forged)
+	ca.send(wire.FrameSignal, b[:], []byte("not json"))
 	frame := cb.read()
 	src, payload, _ := wire.SplitAddressed(frame.Body)
-	var envelope wire.SignalEnvelope
-	if err := json.Unmarshal(payload, &envelope); err != nil || src != a {
-		t.Fatal(err)
-	}
-	if len(envelope.Vouched) != 1 || envelope.Vouched[0] != outside.Addr() {
-		t.Fatalf("vouched %v", envelope.Vouched)
+	if frame.Type != wire.FrameSignal || src != a || string(payload) != "not json" {
+		t.Fatalf("got %d %s %q", frame.Type, src, payload)
 	}
 }
 

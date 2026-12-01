@@ -280,10 +280,19 @@ func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 		}
 	}
 	pu.access.Unlock()
-	pu.rebind()
+	pu.refreshNow()
 }
 
 func (pu *puncher) rebind() {
+	pu.access.Lock()
+	if !pu.closed {
+		pu.agent.ClearObservations()
+	}
+	pu.access.Unlock()
+	pu.refreshNow()
+}
+
+func (pu *puncher) refreshNow() {
 	select {
 	case pu.refresh <- struct{}{}:
 	default:
@@ -302,14 +311,13 @@ func (pu *puncher) connect(p *peer, now time.Time) {
 	pu.scheduleLocked()
 }
 
-func (pu *puncher) signal(from wire.ID, envelope wire.SignalEnvelope) {
+func (pu *puncher) signal(from wire.ID, payload []byte) {
 	now := time.Now()
-	s, err := wire.DecodeSignal(envelope.Signal, now)
+	s, err := wire.DecodeSignal(payload, now)
 	if err != nil {
 		pu.node.logger.Debug("bad signal from ", from, ": ", err)
 		return
 	}
-	s.Vouched = envelope.Vouched
 	pu.access.Lock()
 	defer pu.access.Unlock()
 	if pu.closed || pu.byShort[from.Short()] == nil || pu.byShort[from.Short()].id != from {
@@ -335,7 +343,7 @@ func (pu *puncher) Signal(short uint32, m punch.Signal) {
 	if err != nil {
 		return
 	}
-	pu.node.hub.sendSignal(p.id, wire.SignalEnvelope{Signal: payload})
+	pu.node.hub.sendSignal(p.id, payload)
 }
 
 func (pu *puncher) OpenSockets(count int) []punch.SocketID {

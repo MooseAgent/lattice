@@ -17,11 +17,9 @@ import (
 )
 
 const (
-	helloTimeout  = 10 * time.Second
-	writeTimeout  = 10 * time.Second
-	sendQueue     = 512
-	vouchLifetime = 10 * time.Minute
-	maxVouched    = 4
+	helloTimeout = 10 * time.Second
+	writeTimeout = 10 * time.Second
+	sendQueue    = 512
 )
 
 type Hub struct {
@@ -30,15 +28,9 @@ type Hub struct {
 	reflectors []netip.AddrPort
 	registry   *registry
 
-	access    sync.RWMutex
-	sessions  map[wire.ID]*session
-	reflected map[wire.ID][]reflection
-	closed    bool
-}
-
-type reflection struct {
-	addr netip.Addr
-	at   time.Time
+	access   sync.RWMutex
+	sessions map[wire.ID]*session
+	closed   bool
 }
 
 type session struct {
@@ -79,7 +71,6 @@ func New(config Config, logger logger.ContextLogger) (*Hub, error) {
 		reflectors: slices.Clone(config.Reflectors),
 		registry:   r,
 		sessions:   make(map[wire.ID]*session),
-		reflected:  make(map[wire.ID][]reflection),
 	}, nil
 }
 
@@ -136,10 +127,8 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 			return err
 		}
 		switch frame.Type {
-		case wire.FrameRelay:
+		case wire.FrameRelay, wire.FrameSignal:
 			h.forward(s, frame)
-		case wire.FrameSignal:
-			h.forwardSignal(ctx, s, frame)
 		case wire.FramePing:
 			s.enqueue(wire.AppendFrame(nil, wire.FramePong, frame.Body))
 		}
@@ -216,56 +205,10 @@ func (h *Hub) forward(from *session, frame wire.Frame) {
 	}
 }
 
-func (h *Hub) forwardSignal(ctx context.Context, from *session, frame wire.Frame) {
-	to, payload, err := wire.SplitAddressed(frame.Body)
-	if err != nil {
-		return
-	}
-	target := h.peerSession(from, to)
-	if target == nil {
-		return
-	}
-	var envelope wire.SignalEnvelope
-	if err = json.Unmarshal(payload, &envelope); err != nil {
-		h.logger.DebugContext(ctx, "bad signal from ", from.id, ": ", err)
-		return
-	}
-	envelope.Vouched = h.vouched(from.id, time.Now())
-	payload, err = json.Marshal(envelope)
-	if err != nil {
-		return
-	}
-	target.enqueue(wire.AppendFrame(nil, wire.FrameSignal, from.id[:], payload))
-}
-
-// HandleReflect answers a sealed reflect request and records the source as vouched.
 func (h *Hub) HandleReflect(request []byte, source netip.AddrPort, now time.Time) []byte {
-	id, key, err := wire.OpenReflectRequest(request, h.registry.key)
+	_, key, err := wire.OpenReflectRequest(request, h.registry.key)
 	if err != nil {
 		return nil
 	}
-	source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
-	h.access.Lock()
-	recent := slices.DeleteFunc(h.reflected[id], func(r reflection) bool {
-		return r.addr == source.Addr() || now.Sub(r.at) > vouchLifetime
-	})
-	recent = append(recent, reflection{addr: source.Addr(), at: now})
-	if len(recent) > maxVouched {
-		recent = recent[len(recent)-maxVouched:]
-	}
-	h.reflected[id] = recent
-	h.access.Unlock()
-	return wire.SealReflectReply(key, source)
-}
-
-func (h *Hub) vouched(id wire.ID, now time.Time) []netip.Addr {
-	h.access.RLock()
-	defer h.access.RUnlock()
-	var out []netip.Addr
-	for _, r := range h.reflected[id] {
-		if now.Sub(r.at) <= vouchLifetime {
-			out = append(out, r.addr)
-		}
-	}
-	return out
+	return wire.SealReflectReply(key, netip.AddrPortFrom(source.Addr().Unmap(), source.Port()))
 }
