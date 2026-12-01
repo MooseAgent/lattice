@@ -1,6 +1,7 @@
 package punch
 
 import (
+	"errors"
 	"io"
 	"math/rand/v2"
 	"time"
@@ -34,9 +35,11 @@ type Config struct {
 	BirthdayInterval  time.Duration
 	BirthdayCooldown  time.Duration
 	BirthdayEnabled   bool
+	BirthdayRuns      int
 
 	MaxProbeSize  int
 	MaxCandidates int
+	MaxQueue      int
 
 	Classify ClassifyConfig
 
@@ -68,10 +71,38 @@ func DefaultConfig() Config {
 		BirthdayInterval:  10 * time.Millisecond,
 		BirthdayCooldown:  5 * time.Minute,
 		BirthdayEnabled:   true,
+		BirthdayRuns:      2,
 		MaxProbeSize:      256,
 		MaxCandidates:     100,
+		MaxQueue:          8192,
 		Classify:          DefaultClassifyConfig(),
 	}
+}
+
+func (c Config) Validate() error {
+	positive := []time.Duration{
+		c.BurstInterval, c.PaceInterval, c.GlobalSpacing, c.AttemptTimeout, c.RetryAfter,
+		c.TrustDuration, c.Heartbeat, c.Upgrade, c.Idle, c.PingTimeout, c.BirthdayInterval,
+	}
+	for _, d := range positive {
+		if d <= 0 {
+			return errors.New("punch: intervals must be positive")
+		}
+	}
+	switch {
+	case c.BurstDuration < 0 || c.EscalateAfter < 0 || c.GoodEnough < 0 || c.BirthdayCooldown < 0:
+		return errors.New("punch: durations must not be negative")
+	case c.PrimeTTL < 0 || c.PrimeTTL > 255:
+		return errors.New("punch: bad prime TTL")
+	case c.MaxAttempts < 1 || c.PredictLimit < 0 || c.MaxCandidates < 1 || c.MaxQueue < 1:
+		return errors.New("punch: bad limits")
+	case c.BirthdayEnabled && (c.BirthdaySockets < 1 || c.BirthdayMaxProbes < 1 || c.BirthdayRuns < 1 ||
+		!(c.BirthdayTarget > 0 && c.BirthdayTarget < 1)):
+		return errors.New("punch: bad birthday budget")
+	case c.MaxProbeSize > MaxProbeLen:
+		return errors.New("punch: probe size too large")
+	}
+	return c.Classify.validate()
 }
 
 // smallest k (16, 32, ...) whose probe count fits the budget.

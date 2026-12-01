@@ -1,28 +1,11 @@
 package punch
 
 import (
+	"errors"
 	"math"
 	"net/netip"
 	"slices"
 	"time"
-)
-
-type MappingClass uint8
-
-const (
-	MappingUnknown MappingClass = iota
-	MappingIndependent
-	MappingDependent
-)
-
-type AllocationClass uint8
-
-const (
-	AllocUnknown AllocationClass = iota
-	AllocPreserve
-	AllocSequential
-	AllocRandom
-	AllocRandomInBlock
 )
 
 type FilterClass uint8
@@ -40,28 +23,105 @@ type Observation struct {
 	At       time.Time
 }
 
-type Profile struct {
-	Mapping    MappingClass
-	Allocation AllocationClass
-	Filtering  FilterClass
+// Mapping is nil (unknown), Independent or Dependent.
+type Mapping interface{ isMapping() }
 
-	OutsideIP     netip.Addr
-	IPVaries      bool
-	PortPreserved bool
+type Independent struct{ Preserved bool }
 
-	LastPort uint16
-	LastAt   time.Time
-	Rate     float64
+type Dependent struct{ Ports Allocation }
 
-	BlockLow  uint16
-	BlockSize int
+func (Independent) isMapping() {}
+func (Dependent) isMapping()   {}
 
-	Lifetime time.Duration
+// Allocation is Sequential or Random.
+type Allocation interface{ isAllocation() }
+
+type Sequential struct {
+	Last uint16
+	At   time.Time
+	Rate float64
 }
 
-func (p Profile) Easy() bool { return p.Mapping == MappingIndependent }
+type Random struct {
+	Low  uint16
+	Size int
+}
+
+func (Sequential) isAllocation() {}
+func (Random) isAllocation()     {}
+
+var FullRange = Random{Low: dynamicPortLow, Size: dynamicPortHigh - dynamicPortLow + 1}
+
+func (r Random) High() int { return int(r.Low) + r.Size - 1 }
+
+type Profile struct {
+	Mapping   Mapping
+	Filtering FilterClass
+	OutsideIP netip.Addr
+	IPVaries  bool
+	Lifetime  time.Duration
+}
+
+const maxRate = 10_000
+
+func (p Profile) Validate() error {
+	switch m := p.Mapping.(type) {
+	case nil:
+		if p.OutsideIP.IsValid() {
+			return errors.New("outside IP without mapping")
+		}
+		return nil
+	case Independent:
+	case Dependent:
+		switch a := m.Ports.(type) {
+		case Sequential:
+			if a.Last < dynamicPortLow || !(a.Rate >= 0 && a.Rate <= maxRate) {
+				return errors.New("bad sequential allocation")
+			}
+		case Random:
+			if a.Low < dynamicPortLow || a.Size <= 0 || a.High() > dynamicPortHigh ||
+				a != FullRange && (a.Size&(a.Size-1) != 0 || int(a.Low)%a.Size != 0) {
+				return errors.New("bad random allocation")
+			}
+		default:
+			return errors.New("dependent mapping without allocation")
+		}
+	default:
+		return errors.New("unknown mapping")
+	}
+	if !p.OutsideIP.IsValid() || !p.OutsideIP.Is4() {
+		return errors.New("mapping without IPv4 outside IP")
+	}
+	if p.Filtering > FilterAddressPortDependent || p.Lifetime < 0 {
+		return errors.New("bad filtering or lifetime")
+	}
+	return nil
+}
+
+func (p Profile) Easy() bool {
+	_, ok := p.Mapping.(Independent)
+	return ok
+}
 
 func (p Profile) RestrictiveFilter() bool { return p.Filtering != FilterIndependent }
+
+func (p Profile) randomPorts() (Random, bool) {
+	d, ok := p.Mapping.(Dependent)
+	if !ok {
+		return Random{}, false
+	}
+	r, ok := d.Ports.(Random)
+	return r, ok
+}
+
+func (p Profile) sequentialPorts() (Sequential, bool) {
+	d, ok := p.Mapping.(Dependent)
+	if !ok {
+		return Sequential{}, false
+	}
+	s, ok := d.Ports.(Sequential)
+	return s, ok
+}
 
 type ClassifyConfig struct {
 	SequentialGap int
@@ -73,6 +133,14 @@ func DefaultClassifyConfig() ClassifyConfig {
 	return ClassifyConfig{SequentialGap: 4, MinBlock: 512, MaxBlock: 8192}
 }
 
+func (c ClassifyConfig) validate() error {
+	pow2 := func(n int) bool { return n > 0 && n&(n-1) == 0 }
+	if c.SequentialGap < 1 || !pow2(c.MinBlock) || !pow2(c.MaxBlock) || c.MinBlock > c.MaxBlock || c.MaxBlock > 32768 {
+		return errors.New("bad classify config")
+	}
+	return nil
+}
+
 const (
 	dynamicPortLow  = 1024
 	dynamicPortHigh = 65535
@@ -82,57 +150,48 @@ func Classify(localPort uint16, observations []Observation, config ClassifyConfi
 	var obs []Observation
 	for _, o := range observations {
 		if o.Mapped.Addr().Unmap().Is4() && o.Mapped.Port() != 0 {
-			obs = append(obs, o)
+			obs = append(obs, Observation{Observer: o.Observer, Mapped: netip.AddrPortFrom(o.Mapped.Addr().Unmap(), o.Mapped.Port()), At: o.At})
 		}
 	}
-	var p Profile
 	if len(obs) == 0 {
-		return p
+		return Profile{}
 	}
 	slices.SortStableFunc(obs, func(a, b Observation) int { return a.At.Compare(b.At) })
 	last := obs[len(obs)-1]
-	p.OutsideIP = last.Mapped.Addr().Unmap()
-	p.LastPort = last.Mapped.Port()
-	p.LastAt = last.At
+	p := Profile{OutsideIP: last.Mapped.Addr()}
 
 	observers := make(map[netip.Addr]struct{})
 	portSet := make(map[uint16]struct{})
 	for _, o := range obs {
 		observers[o.Observer.Addr().Unmap()] = struct{}{}
 		portSet[o.Mapped.Port()] = struct{}{}
-		if o.Mapped.Addr().Unmap() != p.OutsideIP {
+		if o.Mapped.Addr() != p.OutsideIP {
 			p.IPVaries = true
 		}
 	}
-	p.PortPreserved = len(portSet) == 1 && p.LastPort == localPort
-
-	if len(portSet) > 1 {
-		p.Mapping = MappingDependent
-	} else if len(observers) >= 2 {
-		p.Mapping = MappingIndependent
-		if p.PortPreserved {
-			p.Allocation = AllocPreserve
-		}
+	switch {
+	case len(portSet) == 1 && len(observers) >= 2:
+		p.Mapping = Independent{Preserved: last.Mapped.Port() == localPort}
 		return p
-	} else {
-		return p // one observer cannot tell classes apart
+	case len(portSet) == 1:
+		return Profile{} // one observer cannot tell classes apart
 	}
-
 	ports := make([]int, 0, len(portSet))
 	for port := range portSet {
 		ports = append(ports, int(port))
 	}
 	slices.Sort(ports)
-	if sequential(ports, config.SequentialGap) {
-		p.Allocation = AllocSequential
-		p.Rate = backgroundRate(obs)
-		return p
-	}
-	p.Allocation = AllocRandom
-	if low, size, ok := estimateBlock(ports, config); ok {
-		p.Allocation = AllocRandomInBlock
-		p.BlockLow = low
-		p.BlockSize = size
+	switch {
+	case ports[0] < dynamicPortLow:
+		p.Mapping = Dependent{Ports: FullRange}
+	case sequential(ports, config.SequentialGap):
+		p.Mapping = Dependent{Ports: Sequential{Last: last.Mapped.Port(), At: last.At, Rate: backgroundRate(obs)}}
+	default:
+		block, ok := estimateBlock(ports, config)
+		if !ok {
+			block = FullRange
+		}
+		p.Mapping = Dependent{Ports: block}
 	}
 	return p
 }
@@ -162,40 +221,35 @@ func backgroundRate(timeOrdered []Observation) float64 {
 
 // smallest aligned power-of-two block holding all samples (uniform MLE);
 // rejected if full-range samples would land in one such block >5% of the time.
-func estimateBlock(sortedPorts []int, config ClassifyConfig) (uint16, int, bool) {
+func estimateBlock(sortedPorts []int, config ClassifyConfig) (Random, bool) {
 	n := len(sortedPorts)
 	if n < 3 {
-		return 0, 0, false
+		return Random{}, false
 	}
 	low, high := sortedPorts[0], sortedPorts[n-1]
-	const fullRange = dynamicPortHigh - dynamicPortLow + 1
-	for size := max(config.MinBlock, 1); size <= config.MaxBlock; size *= 2 {
+	for size := config.MinBlock; size <= config.MaxBlock; size *= 2 {
 		base := low &^ (size - 1)
 		if high >= base+size {
 			continue
 		}
-		chance := math.Pow(float64(size)/fullRange, float64(n-1))
-		if chance > 0.05 {
-			return 0, 0, false
+		if base < dynamicPortLow || math.Pow(float64(size)/float64(FullRange.Size), float64(n-1)) > 0.05 {
+			return Random{}, false
 		}
-		return uint16(base), size, true
+		return Random{Low: uint16(base), Size: size}, true
 	}
-	return 0, 0, false
+	return Random{}, false
 }
 
 // center = last + own + rate*(elapsed+delay) (Keller et al.); window covers
 // Poisson spread, at least realm's +4.
-func PredictPorts(p Profile, now time.Time, delay time.Duration, limit int) []uint16 {
-	if p.Allocation != AllocSequential || p.LastPort == 0 || limit <= 0 {
-		return nil
-	}
-	elapsed := now.Sub(p.LastAt) + delay
-	expected := p.Rate * math.Max(0, elapsed.Seconds())
-	center := int(p.LastPort) + 1 + int(math.Round(expected))
+func PredictPorts(s Sequential, now time.Time, delay time.Duration, limit int) []uint16 {
+	elapsed := now.Sub(s.At) + delay
+	expected := s.Rate * math.Max(0, elapsed.Seconds())
+	center := int(s.Last) + 1 + int(math.Round(expected))
 	spread := max(4, int(math.Ceil(2*math.Sqrt(expected))))
 	var out []uint16
 	add := func(port int) {
-		if port > int(p.LastPort) && port <= dynamicPortHigh && len(out) < limit {
+		if port > int(s.Last) && port <= dynamicPortHigh && len(out) < limit {
 			out = append(out, uint16(port))
 		}
 	}
@@ -205,13 +259,6 @@ func PredictPorts(p Profile, now time.Time, delay time.Duration, limit int) []ui
 		add(center - d)
 	}
 	return out
-}
-
-func (p Profile) SearchSpace() (low uint16, size int) {
-	if p.Allocation == AllocRandomInBlock && p.BlockSize > 0 {
-		return p.BlockLow, p.BlockSize
-	}
-	return dynamicPortLow, dynamicPortHigh - dynamicPortLow + 1
 }
 
 func BirthdaySuccess(n, k, m int) float64 {
@@ -240,4 +287,12 @@ func KeepaliveInterval(lifetime, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return max(time.Second, min(fallback, lifetime-slack))
+}
+
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+// pong from a LAN or CGN-inside peer reports an inside mapping, useless for classifying.
+func publicAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsGlobalUnicast() && !addr.IsPrivate() && !sharedAddressSpace.Contains(addr)
 }
