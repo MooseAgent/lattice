@@ -189,8 +189,9 @@ func TestRelayThenDirect(t *testing.T) {
 		"laptop": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
 		"server": {Address: host("100.100.0.2/32"), Tags: []string{"machine"}},
 	}, []hub.Rule{{From: []string{"human"}, To: []string{"machine"}}})
-	laptop, laptopRx := m.join("laptop", true, "")
 	server, serverRx := m.join("server", true, "")
+	waitFor(t, "server in mesh", server.Ready)
+	laptop, laptopRx := m.join("laptop", true, "")
 
 	laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "early")})
 	serverRx.expect(t, "early")
@@ -204,11 +205,11 @@ func TestRelayThenDirect(t *testing.T) {
 	waitFor(t, "direct tunnel", func() bool {
 		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
 		p := laptop.peerByID(m.ids["server"])
-		return p != nil && p.slots[directPath].Load() != nil
+		return p != nil && p.direct.Load() != nil
 	})
 	laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "direct")})
 	serverRx.skipUntil(t, "direct")
-	if p := server.peerByID(m.ids["laptop"]); p.slots[directPath].Load() == nil {
+	if p := server.peerByID(m.ids["laptop"]); p.direct.Load() == nil {
 		t.Fatal("server side has no direct tunnel")
 	}
 }
@@ -219,9 +220,10 @@ func TestExitNodeAndSpoofing(t *testing.T) {
 		"exit":  {Address: host("100.100.0.2/32"), Tags: []string{"exit"}, Routes: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}},
 		"other": {Address: host("100.100.0.3/32"), Tags: []string{"exit"}, Routes: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}},
 	}, []hub.Rule{{From: []string{"human"}, To: []string{"exit"}}})
-	phone, phoneRx := m.join("phone", false, "exit")
 	exit, exitRx := m.join("exit", false, "")
 	m.join("other", false, "")
+	waitFor(t, "exit in mesh", exit.Ready)
+	phone, phoneRx := m.join("phone", false, "exit")
 
 	phone.WritePackets([][]byte{udpPacket(ap("100.100.0.1:6000"), ap("1.1.1.1:53"), "query")})
 	exitRx.expect(t, "query")

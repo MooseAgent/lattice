@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -12,10 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/sagernet/quic-go"
 	"github.com/sagernet/sing-box/transport/lattice/punch"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
-	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
 
@@ -58,9 +57,7 @@ type Node struct {
 	exit    string
 	flows   *flowTable
 	hub     *hubLink
-
-	relay          *relayConn
-	relayTransport *quic.Transport
+	byID    atomic.Pointer[map[wire.ID]*peer]
 
 	self   atomic.Pointer[wire.Node]
 	routes atomic.Pointer[routeTable]
@@ -101,9 +98,8 @@ func New(options Options) (*Node, error) {
 	}
 	n.self.Store(&wire.Node{ID: options.ID, Address: options.Address})
 	n.routes.Store(&routeTable{})
+	n.byID.Store(&map[wire.ID]*peer{})
 	n.hub = newHubLink(n, n, options.DialHub)
-	n.relay = newRelayConn(options.ID, n.hub.sendRelay)
-	n.relayTransport = &quic.Transport{Conn: n.relay}
 	if options.ListenPacket != nil {
 		if n.punch, err = newPuncher(n, options); err != nil {
 			cancel()
@@ -114,13 +110,8 @@ func New(options Options) (*Node, error) {
 }
 
 func (n *Node) Start() error {
-	listener, err := n.relayTransport.Listen(n.serverTLS(n.verifyRelayClient), quicConfig(true))
-	if err != nil {
-		return E.Cause(err, "listen relay")
-	}
-	n.accept(listener, relayPath, 0)
 	if n.punch != nil {
-		if err = n.punch.start(); err != nil {
+		if err := n.punch.start(); err != nil {
 			return err
 		}
 	}
@@ -142,8 +133,6 @@ func (n *Node) Close() error {
 	if n.punch != nil {
 		n.punch.close()
 	}
-	n.relayTransport.Close()
-	n.relay.Close()
 	n.wg.Wait()
 	return nil
 }
@@ -204,6 +193,8 @@ func (n *Node) hubNetmap(m wire.Netmap) {
 			removed = append(removed, p)
 		}
 	}
+	byID := maps.Clone(n.peers)
+	n.byID.Store(&byID)
 	n.exitPeer = n.resolveExit()
 	n.routes.Store(n.buildRoutes())
 	self := m.Self
@@ -278,8 +269,12 @@ func (n *Node) buildRoutes() *routeTable {
 	return &table
 }
 
-func (n *Node) hubRelay(from wire.ID, payload []byte) {
-	n.relay.deliver(from, payload)
+func (n *Node) hubRelay(from wire.ID, packet []byte) {
+	if p := n.peerByID(from); p != nil {
+		now := time.Now()
+		p.touch(now)
+		n.receive(p, packet, now)
+	}
 }
 
 func (n *Node) hubSignal(from wire.ID, payload []byte) {
@@ -300,9 +295,7 @@ func (n *Node) peerByKey(key ed25519.PublicKey) *peer {
 }
 
 func (n *Node) peerByID(id wire.ID) *peer {
-	n.access.Lock()
-	defer n.access.Unlock()
-	return n.peers[id]
+	return (*n.byID.Load())[id]
 }
 
 // WritePackets routes IP packets from the local stack to peers.

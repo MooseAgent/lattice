@@ -21,6 +21,7 @@ const (
 	hubBackoffMax    = 30 * time.Second
 	hubStableSession = 30 * time.Second
 	hubSendQueue     = 1024
+	hubEarlyFrames   = 256
 )
 
 type hubHandler interface {
@@ -51,8 +52,9 @@ func newHubLink(node *Node, handler hubHandler, dial func(context.Context) (net.
 
 func (h *hubLink) RTT() time.Duration { return time.Duration(h.rtt.Load()) }
 
+// frames queued while dialing leave right after the hello, so startup data is not lost.
 func (h *hubLink) enqueue(frame []byte) bool {
-	if !h.up.Load() {
+	if !h.up.Load() && len(h.outbox) >= hubEarlyFrames {
 		return false
 	}
 	select {
@@ -116,9 +118,11 @@ func (h *hubLink) session(ctx context.Context) error {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	context.AfterFunc(sessionCtx, func() { conn.Close() })
-	h.drain()
 	h.up.Store(true)
-	defer h.up.Store(false)
+	defer func() {
+		h.up.Store(false)
+		h.drain()
+	}()
 	go h.writeLoop(sessionCtx, conn)
 
 	reader := bufio.NewReader(conn)

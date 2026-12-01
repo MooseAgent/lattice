@@ -125,12 +125,12 @@ func (pu *puncher) openSocketLocked(port uint16) (*socket, error) {
 		Conn:              conn,
 		PacketInterceptor: func(b []byte, addr net.Addr, _ quic.PacketInfo) bool { return pu.intercept(id, b, addr) },
 	}
-	listener, err := s.transport.Listen(n.serverTLS(n.verifyRelayClient), quicConfig(false))
+	listener, err := s.transport.Listen(n.serverTLS(), quicConfig())
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
-	n.accept(listener, directPath, id)
+	n.accept(listener, id)
 	pu.sockets[id] = s
 	return s, nil
 }

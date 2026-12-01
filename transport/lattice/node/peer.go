@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,32 +17,16 @@ import (
 )
 
 const (
-	maxPending      = 128
-	touchInterval   = time.Second
-	dialTimeout     = 10 * time.Second
-	redialBackoff   = 2 * time.Second
-	tunnelIdle      = time.Minute
-	relayPacketSize = 1452
-	directPacket    = 1400
+	touchInterval = time.Second
+	dialTimeout   = 10 * time.Second
+	redialBackoff = 2 * time.Second
+	tunnelIdle    = time.Minute
+	directPacket  = 1400
 )
 
-type pathKind uint8
-
-const (
-	relayPath pathKind = iota
-	directPath
-)
-
-func (k pathKind) String() string {
-	if k == relayPath {
-		return "relay"
-	}
-	return "direct"
-}
-
+// tunnel is a QUIC connection on a hole-punched path; the relay path has none.
 type tunnel struct {
 	conn   *quic.Conn
-	kind   pathKind
 	dialer wire.ID
 	socket punch.SocketID
 	addr   netip.AddrPort
@@ -65,14 +48,12 @@ type peer struct {
 	node      *Node
 	id        wire.ID
 	info      atomic.Pointer[wire.Peer]
-	slots     [2]atomic.Pointer[tunnel]
+	direct    atomic.Pointer[tunnel]
 	lastTouch atomic.Int64
-	path      atomic.Pointer[punch.Path]
 
 	access   sync.Mutex
-	pending  [][]byte
-	dialing  [2]bool
-	lastFail [2]time.Time
+	dialing  bool
+	lastFail time.Time
 	closed   bool
 }
 
@@ -85,7 +66,7 @@ func newPeer(n *Node, info wire.Peer) *peer {
 func (p *peer) update(info wire.Peer) {
 	old := p.info.Swap(&info)
 	if !old.PublicKey.Equal(info.PublicKey) {
-		p.closeTunnels()
+		p.closeDirect()
 	}
 }
 
@@ -94,9 +75,6 @@ func (p *peer) touch(now time.Time) {
 	if now.UnixNano()-last < int64(touchInterval) || !p.lastTouch.CompareAndSwap(last, now.UnixNano()) {
 		return
 	}
-	if p.slots[directPath].Load() == nil {
-		p.ensure(relayPath, nil)
-	}
 	if pu := p.node.punch; pu != nil {
 		pu.connect(p, now)
 	}
@@ -104,19 +82,10 @@ func (p *peer) touch(now time.Time) {
 
 func (p *peer) send(packet []byte, now time.Time) {
 	p.touch(now)
-	for _, kind := range []pathKind{directPath, relayPath} {
-		if t := p.slots[kind].Load(); t != nil {
-			if p.sendOn(t, packet) {
-				return
-			}
-		}
+	if t := p.direct.Load(); t != nil && p.sendOn(t, packet) {
+		return
 	}
-	p.access.Lock()
-	if !p.closed && len(p.pending) < maxPending {
-		p.pending = append(p.pending, slices.Clone(packet))
-	}
-	p.access.Unlock()
-	p.ensure(relayPath, nil)
+	p.node.hub.sendRelay(p.id, packet)
 }
 
 func (p *peer) sendOn(t *tunnel, packet []byte) bool {
@@ -131,78 +100,61 @@ func (p *peer) sendOn(t *tunnel, packet []byte) bool {
 	return false
 }
 
-func (p *peer) ensure(kind pathKind, path *punch.Path) {
+func (p *peer) ensureDirect(path punch.Path) {
 	p.access.Lock()
 	defer p.access.Unlock()
-	current := p.slots[kind].Load()
+	current := p.direct.Load()
 	switch {
-	case p.closed || p.dialing[kind] || time.Since(p.lastFail[kind]) < redialBackoff:
+	case p.closed || p.dialing || time.Since(p.lastFail) < redialBackoff:
 		return
-	case current != nil && current.alive() && (kind == relayPath || current.socket == path.Socket && current.addr == path.Addr):
+	case current != nil && current.alive() && current.socket == path.Socket && current.addr == path.Addr:
 		return
 	}
-	p.dialing[kind] = true
-	p.node.goroutine(func() { p.dial(kind, path) })
+	p.dialing = true
+	p.node.goroutine(func() { p.dial(path) })
 }
 
-func (p *peer) dial(kind pathKind, path *punch.Path) {
+func (p *peer) dial(path punch.Path) {
 	n := p.node
 	ctx, cancel := context.WithTimeout(n.ctx, dialTimeout)
 	defer cancel()
-	tlsConfig := n.clientTLS(p.info.Load().PublicKey)
 	var (
 		conn *quic.Conn
-		err  error
+		err  = net.ErrClosed
 	)
-	t := &tunnel{kind: kind, dialer: n.id}
-	if kind == relayPath {
-		conn, err = n.relayTransport.Dial(ctx, relayAddr(p.id), tlsConfig, quicConfig(true))
-	} else {
-		transport := n.punch.transport(path.Socket)
-		if transport == nil {
-			err = net.ErrClosed
-		} else {
-			t.socket, t.addr = path.Socket, path.Addr
-			conn, err = transport.Dial(ctx, net.UDPAddrFromAddrPort(path.Addr), tlsConfig, quicConfig(false))
-		}
+	if transport := n.punch.transport(path.Socket); transport != nil {
+		conn, err = transport.Dial(ctx, net.UDPAddrFromAddrPort(path.Addr), n.clientTLS(p.info.Load().PublicKey), quicConfig())
 	}
 	p.access.Lock()
-	p.dialing[kind] = false
+	p.dialing = false
 	if err != nil {
-		p.lastFail[kind] = time.Now()
+		p.lastFail = time.Now()
 	}
 	p.access.Unlock()
 	if err != nil {
 		if n.ctx.Err() == nil {
-			n.logger.Debug("dial ", describe(p.info.Load().Node), " via ", kind, ": ", err)
+			n.logger.Debug("dial ", describe(p.info.Load().Node), " direct: ", err)
 		}
 		return
 	}
-	t.conn = conn
-	p.install(t)
+	p.install(&tunnel{conn: conn, dialer: n.id, socket: path.Socket, addr: path.Addr})
 }
 
 func (p *peer) install(t *tunnel) {
-	slot := &p.slots[t.kind]
 	p.access.Lock()
-	old := slot.Load()
+	old := p.direct.Load()
 	if p.closed || !t.replaces(old) {
 		p.access.Unlock()
 		t.close()
 		return
 	}
-	slot.Store(t)
-	pending := p.pending
-	p.pending = nil
+	p.direct.Store(t)
 	p.access.Unlock()
 	if old != nil && old != t {
 		old.close()
 	}
-	p.node.logger.Debug("tunnel to ", describe(p.info.Load().Node), " up via ", t.kind)
+	p.node.logger.Debug("direct tunnel to ", describe(p.info.Load().Node), " up via ", t.addr)
 	p.node.goroutine(func() { p.receiveLoop(t) })
-	for _, packet := range pending {
-		p.sendOn(t, packet)
-	}
 }
 
 func (p *peer) receiveLoop(t *tunnel) {
@@ -220,55 +172,46 @@ func (p *peer) receiveLoop(t *tunnel) {
 }
 
 func (p *peer) drop(t *tunnel) {
-	if p.slots[t.kind].CompareAndSwap(t, nil) {
-		p.node.logger.Debug("tunnel to ", describe(p.info.Load().Node), " via ", t.kind, " closed")
+	if p.direct.CompareAndSwap(t, nil) {
+		p.node.logger.Debug("direct tunnel to ", describe(p.info.Load().Node), " closed")
 	}
 	t.close()
 }
 
 // pathChanged runs under the puncher lock, so it only hands work off.
+// The lower ID dials; the other side adopts the incoming connection.
 func (p *peer) pathChanged(path punch.Path) {
 	if !path.Valid() {
-		p.path.Store(nil)
-		if t := p.slots[directPath].Load(); t != nil {
+		if t := p.direct.Load(); t != nil {
 			p.node.goroutine(func() { p.drop(t) })
 		}
 		return
 	}
-	p.path.Store(&path)
 	if p.node.id.Compare(p.id) < 0 {
-		p.ensure(directPath, &path)
+		p.ensureDirect(path)
 	}
 }
 
-func (p *peer) closeTunnels() {
-	for i := range p.slots {
-		if t := p.slots[i].Swap(nil); t != nil {
-			t.close()
-		}
+func (p *peer) closeDirect() {
+	if t := p.direct.Swap(nil); t != nil {
+		t.close()
 	}
 }
 
 func (p *peer) close() {
 	p.access.Lock()
 	p.closed = true
-	p.pending = nil
 	p.access.Unlock()
-	p.closeTunnels()
+	p.closeDirect()
 }
 
-func quicConfig(relay bool) *quic.Config {
-	c := &quic.Config{
+func quicConfig() *quic.Config {
+	return &quic.Config{
 		EnableDatagrams:      true,
 		MaxIdleTimeout:       tunnelIdle,
 		HandshakeIdleTimeout: dialTimeout / 2,
 		InitialPacketSize:    directPacket,
 	}
-	if relay {
-		c.InitialPacketSize = relayPacketSize
-		c.DisablePathMTUDiscovery = true
-	}
-	return c
 }
 
 func (n *Node) clientTLS(expected ed25519.PublicKey) *tls.Config {
@@ -280,30 +223,28 @@ func (n *Node) clientTLS(expected ed25519.PublicKey) *tls.Config {
 	})
 }
 
-func (n *Node) serverTLS(verify func(ed25519.PublicKey) error) *tls.Config {
-	return baseTLS(n.cert, verify)
+func (n *Node) serverTLS() *tls.Config {
+	return baseTLS(n.cert, func(key ed25519.PublicKey) error {
+		if n.peerByKey(key) == nil {
+			return errors.New("lattice: unknown peer key")
+		}
+		return nil
+	})
 }
 
-func (n *Node) verifyRelayClient(key ed25519.PublicKey) error {
-	if n.peerByKey(key) == nil {
-		return errors.New("lattice: unknown peer key")
-	}
-	return nil
-}
-
-func (n *Node) accept(listener *quic.Listener, kind pathKind, socket punch.SocketID) {
+func (n *Node) accept(listener *quic.Listener, socket punch.SocketID) {
 	n.goroutine(func() {
 		for {
 			conn, err := listener.Accept(n.ctx)
 			if err != nil {
 				return
 			}
-			n.goroutine(func() { n.adopt(conn, kind, socket) })
+			n.goroutine(func() { n.adopt(conn, socket) })
 		}
 	})
 }
 
-func (n *Node) adopt(conn *quic.Conn, kind pathKind, socket punch.SocketID) {
+func (n *Node) adopt(conn *quic.Conn, socket punch.SocketID) {
 	certs := conn.ConnectionState().TLS.PeerCertificates
 	var p *peer
 	if len(certs) == 1 {
@@ -311,11 +252,11 @@ func (n *Node) adopt(conn *quic.Conn, kind pathKind, socket punch.SocketID) {
 			p = n.peerByKey(key)
 		}
 	}
-	if p == nil || kind == relayPath && conn.RemoteAddr() != net.Addr(relayAddr(p.id)) {
+	if p == nil {
 		conn.CloseWithError(0, "unknown peer")
 		return
 	}
-	t := &tunnel{conn: conn, kind: kind, dialer: p.id, socket: socket}
+	t := &tunnel{conn: conn, dialer: p.id, socket: socket}
 	if addr, ok := conn.RemoteAddr().(*net.UDPAddr); ok {
 		t.addr = addr.AddrPort()
 	}
