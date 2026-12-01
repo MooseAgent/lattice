@@ -1,0 +1,108 @@
+package node
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"strconv"
+	"time"
+
+	"github.com/sagernet/sing-box/transport/lattice/punch"
+	"github.com/sagernet/tailscale/net/stun"
+)
+
+var defaultSTUNServers = []string{"stun.l.google.com:19302", "stun.cloudflare.com:3478"}
+
+const (
+	stunInterval = 20 * time.Second
+	stunTimeout  = 10 * time.Second
+)
+
+type stunRequest struct {
+	server netip.AddrPort
+	sent   time.Time
+}
+
+func defaultLookup(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+// one IPv4 and one IPv6 target per server; Classify uses IPv4, both give candidates.
+func (pu *puncher) resolveSTUN(servers []string) []netip.AddrPort {
+	var targets []netip.AddrPort
+	for _, server := range servers {
+		host, portText, err := net.SplitHostPort(server)
+		if err != nil {
+			continue
+		}
+		port, err := strconv.ParseUint(portText, 10, 16)
+		if err != nil {
+			continue
+		}
+		addrs := []netip.Addr{}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			addrs = append(addrs, addr)
+		} else {
+			ctx, cancel := context.WithTimeout(pu.node.ctx, stunTimeout/2)
+			addrs, err = pu.lookup(ctx, host)
+			cancel()
+			if err != nil {
+				pu.node.logger.Debug("resolve STUN server ", host, ": ", err)
+				continue
+			}
+		}
+		var have4, have6 bool
+		for _, addr := range addrs {
+			addr = addr.Unmap()
+			if addr.Is4() && !have4 || addr.Is6() && !have6 {
+				have4, have6 = have4 || addr.Is4(), have6 || addr.Is6()
+				targets = append(targets, netip.AddrPortFrom(addr, uint16(port)))
+			}
+		}
+	}
+	return targets
+}
+
+func (pu *puncher) sendSTUN() {
+	pu.access.Lock()
+	main, servers := pu.sockets[punch.MainSocket], pu.stunServers
+	pu.access.Unlock()
+	if main == nil {
+		return
+	}
+	if len(servers) == 0 {
+		servers = defaultSTUNServers
+	}
+	for _, target := range pu.resolveSTUN(servers) {
+		tx := stun.NewTxID()
+		now := time.Now()
+		pu.access.Lock()
+		for id, r := range pu.stunPending {
+			if now.Sub(r.sent) >= stunTimeout {
+				delete(pu.stunPending, id)
+			}
+		}
+		pu.stunPending[tx] = stunRequest{server: target, sent: now}
+		pu.access.Unlock()
+		main.conn.WriteTo(stun.Request(tx), net.UDPAddrFromAddrPort(target))
+	}
+}
+
+// only answers to our own requests count; the client never answers STUN requests.
+func (pu *puncher) stunReply(id punch.SocketID, src netip.AddrPort, b []byte) {
+	tx, mapped, err := stun.ParseResponse(b)
+	if err != nil || id != punch.MainSocket {
+		return
+	}
+	now := time.Now()
+	pu.access.Lock()
+	defer pu.access.Unlock()
+	request, ok := pu.stunPending[tx]
+	if pu.closed || !ok || request.server != src || now.Sub(request.sent) >= stunTimeout {
+		return
+	}
+	delete(pu.stunPending, tx)
+	mapped = netip.AddrPortFrom(mapped.Addr().Unmap(), mapped.Port())
+	pu.agent.AddObservation(punch.Observation{Observer: src, Mapped: mapped, At: now})
+	pu.scheduleLocked()
+}

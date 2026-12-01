@@ -115,6 +115,9 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		DialHub:    dialHub,
 		ListenPort: options.ListenPort,
 		Handler:    e,
+		Lookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return e.dnsRouter.Lookup(ctx, host, adapter.DNSQueryOptions{})
+		},
 	}
 	if !options.DisableDirect {
 		nodeOptions.ListenPacket, err = newUDPListener(ctx, options.DialerOptions)

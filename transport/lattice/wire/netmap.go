@@ -21,7 +21,8 @@ type Peer struct {
 }
 
 type Netmap struct {
-	Self       Node             `json:"self"`
-	Peers      []Peer           `json:"peers"`
-	Reflectors []netip.AddrPort `json:"reflectors,omitempty"`
+	Self  Node   `json:"self"`
+	Peers []Peer `json:"peers"`
+	// public STUN servers as host:port; empty means the client defaults
+	STUN []string `json:"stun,omitempty"`
 }
