@@ -118,6 +118,7 @@ func EndpointRegistry() *endpoint.Registry {
 	registerOpenVPNEndpoints(registry)
 	masque.RegisterEndpoint(registry)
 	registerTailscaleEndpoint(registry)
+	registerLatticeEndpoint(registry)
 
 	return registry
 }
@@ -153,6 +154,7 @@ func ServiceRegistry() *service.Registry {
 
 	registerQUICServices(registry)
 	registerDERPService(registry)
+	registerLatticeService(registry)
 	registerCCMService(registry)
 	registerOCMService(registry)
 	registerOOMKillerService(registry)
