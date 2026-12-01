@@ -286,9 +286,9 @@ func (n *Node) hubRelay(from wire.ID, payload []byte) {
 	n.relay.deliver(from, payload)
 }
 
-func (n *Node) hubSignal(from wire.ID, envelope wire.SignalEnvelope) {
+func (n *Node) hubSignal(from wire.ID, payload []byte) {
 	if n.punch != nil {
-		n.punch.signal(from, envelope)
+		n.punch.signal(from, payload)
 	}
 }
 

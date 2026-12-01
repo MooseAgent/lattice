@@ -33,8 +33,6 @@ type Signal struct {
 	Reply      bool
 	Candidates []Candidate
 	Profile    Profile
-	// outside IPs the hub saw for the sender; set by the receiving transport
-	Vouched []netip.Addr
 }
 
 type Stage uint8
@@ -122,7 +120,6 @@ type peer struct {
 	id       uint32
 	remote   []Candidate
 	profile  Profile
-	sprayIP  netip.Addr
 	relayRTT time.Duration
 
 	attempt      int
@@ -189,6 +186,27 @@ func (a *Agent) AddObservation(o Observation) {
 	if len(a.observations) > 16 {
 		a.observations = slices.Delete(a.observations, 0, len(a.observations)-16)
 	}
+	a.reclassify()
+}
+
+// ClearObservations forgets the outside address, e.g. after a network change.
+func (a *Agent) ClearObservations() {
+	a.observations = nil
+	a.reclassify()
+}
+
+// unconfirmed outside addresses expire, so peers never act on a stale one for long.
+func (a *Agent) expireObservations(now time.Time) {
+	fresh := slices.DeleteFunc(a.observations, func(o Observation) bool {
+		return now.Sub(o.At) >= a.config.ObservationTTL
+	})
+	if len(fresh) != len(a.observations) {
+		a.observations = fresh
+		a.reclassify()
+	}
+}
+
+func (a *Agent) reclassify() {
 	profile := Classify(a.localPort, a.observations, a.config.Classify)
 	profile.Filtering = a.profile.Filtering
 	profile.Lifetime = a.profile.Lifetime
@@ -335,10 +353,6 @@ func (a *Agent) HandleSignal(peerID uint32, m Signal, now time.Time) {
 	p.profile = m.Profile
 	if p.profile.Validate() != nil {
 		p.profile = Profile{}
-	}
-	p.sprayIP = netip.Addr{}
-	if slices.Contains(m.Vouched, p.profile.OutsideIP) {
-		p.sprayIP = p.profile.OutsideIP
 	}
 	a.mergeRemote(p, m.Candidates)
 	switch p.state.(type) {
@@ -508,6 +522,7 @@ func (a *Agent) sendPing(q queued, now time.Time) {
 }
 
 func (a *Agent) Tick(now time.Time) {
+	a.expireObservations(now)
 	for tx, at := range a.answered {
 		if now.Sub(at) >= a.config.PingTimeout {
 			delete(a.answered, tx)
@@ -628,12 +643,12 @@ func (a *Agent) tickPunching(p *peer, s *punching, now time.Time) {
 }
 
 func (a *Agent) escalate(p *peer, s *punching, now time.Time) {
-	if seq, ok := p.profile.sequentialPorts(); ok && p.sprayIP.IsValid() {
+	if seq, ok := p.profile.sequentialPorts(); ok {
 		for _, port := range PredictPorts(seq, now, p.relayRTT/2, a.config.PredictLimit) {
 			if len(p.remote) >= a.config.MaxCandidates {
 				break
 			}
-			p.remote = append(p.remote, Candidate{Addr: netip.AddrPortFrom(p.sprayIP, port), Kind: KindPredicted})
+			p.remote = append(p.remote, Candidate{Addr: netip.AddrPortFrom(p.profile.OutsideIP, port), Kind: KindPredicted})
 		}
 		s.nextBurst = now
 		s.burstEnd = now.Add(a.config.BurstDuration)
@@ -666,12 +681,12 @@ func (a *Agent) sprays() int {
 func (a *Agent) startHardSpray(p *peer, s *punching, ports Random, now time.Time) {
 	var targets []netip.AddrPort
 	for _, c := range p.remote {
-		if c.Addr.Addr().Unmap() == p.sprayIP && len(targets) < maxSprayTargets {
+		if c.Addr.Addr().Unmap() == p.profile.OutsideIP && len(targets) < maxSprayTargets {
 			targets = append(targets, c.Addr)
 		}
 	}
 	k, m := planBirthday(ports.Size, a.config)
-	if !p.sprayIP.IsValid() || k == 0 || len(targets) == 0 {
+	if k == 0 || len(targets) == 0 {
 		return
 	}
 	sockets := a.out.OpenSockets(k)
@@ -685,12 +700,12 @@ func (a *Agent) startHardSpray(p *peer, s *punching, ports Random, now time.Time
 
 func (a *Agent) startEasySpray(p *peer, s *punching, ports Random, now time.Time) {
 	_, m := planBirthday(ports.Size, a.config)
-	if !p.sprayIP.IsValid() || m == 0 {
+	if m == 0 {
 		return
 	}
 	p.lastBirthday = now
 	sp := &easySpray{
-		ip:    p.sprayIP,
+		ip:    p.profile.OutsideIP,
 		ports: a.shuffledPorts(ports, m),
 		next:  now.Add(max(p.relayRTT, 100*time.Millisecond)),
 	}
@@ -734,6 +749,9 @@ func (a *Agent) NextDeadline() time.Time {
 		if !t.IsZero() && (next.IsZero() || t.Before(next)) {
 			next = t
 		}
+	}
+	for _, o := range a.observations {
+		consider(o.At.Add(a.config.ObservationTTL))
 	}
 	if a.queue.len() > 0 {
 		consider(a.lastSend.Add(a.config.GlobalSpacing))
