@@ -243,11 +243,15 @@ func (s *sim) addNode(id uint32, ip string, nat *natConfig, config Config) *simN
 	}
 	s.byIP[n.ip] = n
 	config.Rand = rand.New(rand.NewPCG(s.seed, uint64(id)))
-	agent, err := NewAgent(config, testKeys{id, []byte("sim mesh")}, n, 41641)
+	agent, err := NewAgent(config, id, n, 41641)
 	if err != nil {
 		s.t.Fatal(err)
 	}
 	n.agent = agent
+	for _, other := range s.nodes {
+		agent.AddPeer(other.id)
+		other.agent.AddPeer(id)
+	}
 	s.nodes = append(s.nodes, n)
 	return n
 }
@@ -531,7 +535,7 @@ func TestPrimingAvoidsBlocklist(t *testing.T) {
 }
 
 func TestIgnoresQUIC(t *testing.T) {
-	agent, err := NewAgent(DefaultConfig(), testKeys{1, []byte("k")}, nopOutput{}, 41641)
+	agent, err := NewAgent(DefaultConfig(), 1, nopOutput{}, 41641)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -545,9 +549,8 @@ func TestIgnoresQUIC(t *testing.T) {
 			t.Fatalf("consumed a QUIC packet starting %#x", b[0])
 		}
 	}
-	junk := make([]byte, 100)
-	if !agent.HandlePacket(MainSocket, src, junk, time.Now()) {
-		t.Fatal("passed an unauthenticated probe-shaped packet to QUIC")
+	if agent.HandlePacket(MainSocket, src, make([]byte, 100), time.Now()) {
+		t.Fatal("consumed a packet without the probe magic")
 	}
 }
 
@@ -617,20 +620,13 @@ func TestUnvouchedSprayTarget(t *testing.T) {
 }
 
 func TestPrivateObserverIgnored(t *testing.T) {
-	agent, err := NewAgent(DefaultConfig(), testKeys{1, []byte("k")}, nopOutput{}, 41641)
-	if err != nil {
-		t.Fatal(err)
-	}
+	agent := newProbeAgent(t, nopOutput{}, 2)
 	now := time.Unix(1_700_000_000, 0)
 	agent.AddObservation(Observation{Observer: netip.MustParseAddrPort("192.0.2.1:3478"), Mapped: netip.MustParseAddrPort("203.0.113.1:41641"), At: now})
 	agent.AddObservation(Observation{Observer: netip.MustParseAddrPort("192.0.2.2:3478"), Mapped: netip.MustParseAddrPort("203.0.113.1:41641"), At: now})
-	keys := testKeys{2, []byte("k")}
 	tx := TxID{1}
 	agent.sent[tx] = sentPing{peer: 2, socket: MainSocket, to: netip.MustParseAddrPort("192.168.1.20:41641"), at: now}
-	pong, err := Encode(keys, 1, Message{Type: MsgPong, TxID: tx, Observed: netip.MustParseAddrPort("192.168.1.10:41641")}, 0, rand.NewChaCha8([32]byte{}))
-	if err != nil {
-		t.Fatal(err)
-	}
+	pong := Encode(2, Message{Type: MsgPong, TxID: tx, Observed: netip.MustParseAddrPort("192.168.1.10:41641")}, 0)
 	agent.HandlePacket(MainSocket, netip.MustParseAddrPort("192.168.1.20:41641"), pong, now)
 	if !agent.Profile().Easy() {
 		t.Fatalf("LAN pong changed profile: %+v", agent.Profile())

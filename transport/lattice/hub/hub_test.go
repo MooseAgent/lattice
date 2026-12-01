@@ -100,9 +100,6 @@ func TestHubRelayAndACL(t *testing.T) {
 	if len(mapC.Peers) != 0 {
 		t.Fatalf("printer sees %d peers", len(mapC.Peers))
 	}
-	if mapA.Peers[0].PairKey != mapB.Peers[0].PairKey || mapA.MeshKey != mapB.MeshKey {
-		t.Fatal("peers disagree on keys")
-	}
 	if !mapA.Peers[0].PublicKey.Equal(wire.NodeKey(wire.ClientKey(f.master, server)).Public()) {
 		t.Fatal("netmap public key does not match the client's own derivation")
 	}

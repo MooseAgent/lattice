@@ -1,90 +1,132 @@
 package punch
 
 import (
-	"bytes"
 	"net/netip"
 	"testing"
 	"time"
 )
 
-type testKeys struct {
-	id     uint32
-	secret []byte
+type recordOutput struct {
+	nopOutput
+	sent [][]byte
+	to   []netip.AddrPort
 }
 
-func (k testKeys) LocalID() uint32 { return k.id }
-func (k testKeys) MeshKey() []byte { return DerivePairKey(k.secret, 0, 0) }
-func (k testKeys) PairKey(peer uint32) ([]byte, bool) {
-	if peer == 0 || peer == k.id {
-		return nil, false
-	}
-	return DerivePairKey(k.secret, k.id, peer), true
+func (o *recordOutput) SendUDP(_ SocketID, dst netip.AddrPort, b []byte, _ int) {
+	o.sent = append(o.sent, b)
+	o.to = append(o.to, dst)
 }
 
 func TestProbeRoundTrip(t *testing.T) {
-	secret := []byte("lattice test secret")
-	a, b := testKeys{1, secret}, testKeys{2, secret}
-	observed := netip.MustParseAddrPort("203.0.113.7:41641")
 	for _, m := range []Message{
 		{Type: MsgPing, TxID: TxID{1, 2, 3}},
-		{Type: MsgPong, TxID: TxID{4, 5, 6}, Observed: observed},
+		{Type: MsgPong, TxID: TxID{4, 5, 6}, Observed: netip.MustParseAddrPort("203.0.113.7:41641")},
 		{Type: MsgPong, TxID: TxID{7}, Observed: netip.MustParseAddrPort("[2001:db8::1]:9")},
 	} {
-		for _, size := range []int{0, 300, 5000} {
-			wire, err := Encode(a, 2, m, size, nil)
-			if err != nil {
-				t.Fatal(err)
+		for _, size := range []int{0, 40, 300, 5000} {
+			b := Encode(7, m, size)
+			if b[0]&0xC0 != 0 || !MaybeProbe(b) {
+				t.Fatalf("bad header %#x", b[0])
 			}
-			if wire[0]&0xC0 != 0 {
-				t.Fatalf("top bits set: %#x", wire[0])
+			if want := min(max(size, MinProbeLen), MaxProbeLen); len(b) != want {
+				t.Fatalf("length %d, want %d", len(b), want)
 			}
-			if !MaybeProbe(wire) || IsSTUN(wire) {
-				t.Fatal("classifier rejected a probe")
+			sender, got, err := Decode(b)
+			if err != nil || sender != 7 || got != m {
+				t.Fatalf("got %d %+v %v, want 7 %+v", sender, got, err, m)
 			}
-			if len(wire) > MaxProbeLen || len(wire) < max(size, MinProbeLen) && size <= MaxProbeLen {
-				t.Fatalf("length %d for requested %d", len(wire), size)
-			}
-			sender, got, err := Decode(b, wire)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if sender != 1 || got != m {
-				t.Fatalf("got %d %+v, want 1 %+v", sender, got, m)
-			}
+		}
+	}
+	stun := make([]byte, 40)
+	stun[1] = 0x01
+	stun[4], stun[5], stun[6], stun[7] = 0x21, 0x12, 0xA4, 0x42
+	quic := Encode(7, Message{Type: MsgPing}, 0)
+	quic[0] |= 0x40
+	for _, b := range [][]byte{stun, quic, Encode(7, Message{Type: MsgPing}, 0)[:39]} {
+		if MaybeProbe(b) {
+			t.Fatalf("accepted %x", b[:8])
 		}
 	}
 }
 
-func TestProbeRejects(t *testing.T) {
-	secret := []byte("lattice test secret")
-	a, b := testKeys{1, secret}, testKeys{2, secret}
-	wire, err := Encode(a, 2, Message{Type: MsgPing}, 100, nil)
+func newProbeAgent(t *testing.T, out Output, peers ...uint32) *Agent {
+	agent, err := NewAgent(DefaultConfig(), 1, out, 41641)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tampered := bytes.Clone(wire)
-	tampered[len(tampered)-1] ^= 1
-	if _, _, err := Decode(b, tampered); err == nil {
-		t.Fatal("accepted a tampered probe")
+	for _, p := range peers {
+		agent.AddPeer(p)
 	}
-	header := bytes.Clone(wire)
-	header[0] ^= 1
-	if _, _, err := Decode(b, header); err == nil {
-		t.Fatal("accepted a changed header")
+	return agent
+}
+
+func TestPongMatchesPingLength(t *testing.T) {
+	out := &recordOutput{}
+	agent := newProbeAgent(t, out, 2)
+	src := netip.MustParseAddrPort("198.51.100.2:41641")
+	now := time.Unix(1000, 0)
+	for size := MinProbeLen; size <= DefaultConfig().MaxProbeSize; size++ {
+		out.sent = nil
+		ping := Encode(2, Message{Type: MsgPing, TxID: TxID{byte(size), byte(size >> 8), 1}}, size)
+		agent.HandlePacket(MainSocket, src, ping, now)
+		if len(out.sent) != 1 {
+			t.Fatalf("size %d: %d replies", size, len(out.sent))
+		}
+		if len(out.sent[0]) != len(ping) {
+			t.Fatalf("size %d: pong is %d bytes", size, len(out.sent[0]))
+		}
 	}
-	other := testKeys{2, []byte("another mesh")}
-	if _, _, err := Decode(other, wire); err == nil {
-		t.Fatal("accepted a probe from another mesh")
+}
+
+func TestProbeDrops(t *testing.T) {
+	out := &recordOutput{}
+	agent := newProbeAgent(t, out, 2)
+	src := netip.MustParseAddrPort("198.51.100.2:41641")
+	now := time.Unix(1000, 0)
+	cases := map[string][]byte{
+		"own ID":         Encode(1, Message{Type: MsgPing, TxID: TxID{1}}, 64),
+		"unknown sender": Encode(3, Message{Type: MsgPing, TxID: TxID{2}}, 64),
 	}
-	quicShort := append([]byte{0x40}, wire[1:]...)
-	if MaybeProbe(quicShort) {
-		t.Fatal("a QUIC short header passed the probe check")
+	for name, b := range cases {
+		if !agent.HandlePacket(MainSocket, src, b, now) {
+			t.Fatalf("%s: probe passed to QUIC", name)
+		}
+		if len(out.sent) != 0 {
+			t.Fatalf("%s: answered", name)
+		}
 	}
-	stun := make([]byte, 20)
-	stun[1] = 0x01
-	stun[4], stun[5], stun[6], stun[7] = 0x21, 0x12, 0xA4, 0x42
-	if !IsSTUN(stun) || MaybeProbe(stun) {
-		t.Fatal("STUN classified wrong")
+	ping := Encode(2, Message{Type: MsgPing, TxID: TxID{9}}, 64)
+	agent.HandlePacket(MainSocket, src, ping, now)
+	agent.HandlePacket(MainSocket, src, ping, now)
+	if len(out.sent) != 1 {
+		t.Fatalf("duplicate ping got %d pongs", len(out.sent))
+	}
+	agent.Tick(now.Add(DefaultConfig().PingTimeout))
+	if len(agent.answered) != 0 {
+		t.Fatal("answered TxIDs never expire")
+	}
+}
+
+func TestPongMustMatchOutstandingPing(t *testing.T) {
+	out := &recordOutput{}
+	agent := newProbeAgent(t, out, 2)
+	target := netip.MustParseAddrPort("198.51.100.2:41641")
+	now := time.Unix(1000, 0)
+	agent.AddObservation(Observation{Observer: netip.MustParseAddrPort("192.0.2.1:3478"), Mapped: netip.MustParseAddrPort("203.0.113.1:41641"), At: now})
+	tx := TxID{5}
+	agent.sent[tx] = sentPing{peer: 2, socket: MainSocket, to: target, at: now}
+	pong := func(sender uint32, id TxID) []byte {
+		return Encode(sender, Message{Type: MsgPong, TxID: id, Observed: target}, 40)
+	}
+	agent.HandlePacket(MainSocket, netip.MustParseAddrPort("198.51.100.9:41641"), pong(2, tx), now)
+	agent.HandlePacket(1, target, pong(2, tx), now)
+	agent.HandlePacket(MainSocket, target, pong(2, TxID{6}), now)
+	if p, _ := agent.Path(2); p.Valid() {
+		t.Fatal("accepted a pong from the wrong address, socket or TxID")
+	}
+	agent.HandlePacket(MainSocket, target, pong(2, tx), now)
+	if p, _ := agent.Path(2); !p.Valid() {
+		t.Fatal("matching pong rejected")
 	}
 }
 
