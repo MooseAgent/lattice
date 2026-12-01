@@ -14,10 +14,18 @@ const (
 	defaultTTL = 64
 )
 
+type simAlloc uint8
+
+const (
+	allocPreserve simAlloc = iota
+	allocSequential
+	allocRandom
+)
+
 type natConfig struct {
 	outside    netip.Addr
 	dependent  bool
-	allocation AllocationClass
+	allocation simAlloc
 	filter     FilterClass
 	timeout    time.Duration
 	rate       float64
@@ -86,12 +94,12 @@ func (n *simNAT) allocate(internal netip.AddrPort, now time.Time) uint16 {
 		return p >= dynamicPortLow && p <= dynamicPortHigh && !used
 	}
 	switch n.allocation {
-	case AllocPreserve:
+	case allocPreserve:
 		if free(int(internal.Port())) {
 			return internal.Port()
 		}
 		fallthrough
-	case AllocSequential:
+	case allocSequential:
 		if !n.lastAlloc.IsZero() {
 			n.nextSeq += n.rate * now.Sub(n.lastAlloc).Seconds()
 		}
@@ -184,6 +192,7 @@ func (h *eventHeap) Pop() any {
 
 type simNode struct {
 	sim        *sim
+	noVouch    bool
 	id         uint32
 	ip         netip.Addr
 	nat        *simNAT
@@ -234,7 +243,11 @@ func (s *sim) addNode(id uint32, ip string, nat *natConfig, config Config) *simN
 	}
 	s.byIP[n.ip] = n
 	config.Rand = rand.New(rand.NewPCG(s.seed, uint64(id)))
-	n.agent = NewAgent(config, testKeys{id, []byte("sim mesh")}, n, 41641)
+	agent, err := NewAgent(config, testKeys{id, []byte("sim mesh")}, n, 41641)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	n.agent = agent
 	s.nodes = append(s.nodes, n)
 	return n
 }
@@ -301,6 +314,9 @@ func (n *simNode) receive(port uint16, src netip.AddrPort, b []byte) {
 func (n *simNode) Signal(peer uint32, m Signal) {
 	s := n.sim
 	from := n.id
+	if !n.noVouch {
+		m.Vouched = []netip.Addr{n.outsideIP()}
+	}
 	s.at(s.relayDelay, func() {
 		for _, other := range s.nodes {
 			if other.id == peer {
@@ -308,6 +324,13 @@ func (n *simNode) Signal(peer uint32, m Signal) {
 			}
 		}
 	})
+}
+
+func (n *simNode) outsideIP() netip.Addr {
+	if n.nat != nil {
+		return n.nat.outside
+	}
+	return n.ip
 }
 
 func (n *simNode) OpenSockets(count int) []SocketID {
@@ -397,19 +420,19 @@ func runScenario(t *testing.T, sc scenario, seed uint64) (*simNode, *simNode, St
 	a.agent.Connect(2, s.now)
 	b.agent.NoteActivity(1, s.now)
 	s.run(sc.within)
-	pathA, stageA := a.agent.Path(2, s.now)
-	pathB, _ := b.agent.Path(1, s.now)
-	if pathA.Valid != pathB.Valid {
+	pathA, stageA := a.agent.Path(2)
+	pathB, _ := b.agent.Path(1)
+	if pathA.Valid() != pathB.Valid() {
 		t.Errorf("one-sided path: A %+v B %+v", pathA, pathB)
 	}
 	return a, b, stageA
 }
 
 func cone(ip string, filter FilterClass) *natConfig {
-	return &natConfig{outside: netip.MustParseAddr(ip), allocation: AllocPreserve, filter: filter}
+	return &natConfig{outside: netip.MustParseAddr(ip), allocation: allocPreserve, filter: filter}
 }
 
-func symmetric(ip string, alloc AllocationClass) *natConfig {
+func symmetric(ip string, alloc simAlloc) *natConfig {
 	return &natConfig{
 		outside: netip.MustParseAddr(ip), dependent: true, allocation: alloc,
 		filter: FilterAddressPortDependent, rate: 20,
@@ -417,7 +440,7 @@ func symmetric(ip string, alloc AllocationClass) *natConfig {
 }
 
 func TestScenarios(t *testing.T) {
-	block := symmetric("203.0.113.2", AllocRandom)
+	block := symmetric("203.0.113.2", allocRandom)
 	block.blockLow, block.blockSize = 20480, 1024
 	scenarios := []scenario{
 		{name: "both public", wantStage: StageBasic, within: 3 * time.Second},
@@ -431,12 +454,12 @@ func TestScenarios(t *testing.T) {
 		},
 		{
 			name: "full cone vs random symmetric: learned from ping",
-			a:    cone("203.0.113.1", FilterIndependent), b: symmetric("203.0.113.2", AllocRandom),
+			a:    cone("203.0.113.1", FilterIndependent), b: symmetric("203.0.113.2", allocRandom),
 			filterA: FilterIndependent, wantStage: StageBasic, within: 3 * time.Second,
 		},
 		{
 			name: "port restricted vs sequential symmetric: prediction",
-			a:    cone("203.0.113.1", FilterAddressPortDependent), b: symmetric("203.0.113.2", AllocSequential),
+			a:    cone("203.0.113.1", FilterAddressPortDependent), b: symmetric("203.0.113.2", allocSequential),
 			wantStage: StagePredicted, within: 8 * time.Second,
 		},
 		{
@@ -446,12 +469,12 @@ func TestScenarios(t *testing.T) {
 		},
 		{
 			name: "port restricted vs random symmetric, full range: birthday",
-			a:    cone("203.0.113.1", FilterAddressPortDependent), b: symmetric("203.0.113.2", AllocRandom),
+			a:    cone("203.0.113.1", FilterAddressPortDependent), b: symmetric("203.0.113.2", allocRandom),
 			wantStage: StageBirthday, within: 40 * time.Second,
 		},
 		{
 			name: "random symmetric both: relay only",
-			a:    symmetric("203.0.113.1", AllocRandom), b: symmetric("203.0.113.2", AllocRandom),
+			a:    symmetric("203.0.113.1", allocRandom), b: symmetric("203.0.113.2", allocRandom),
 			wantStage: StageNone, within: 30 * time.Second,
 		},
 	}
@@ -508,7 +531,10 @@ func TestPrimingAvoidsBlocklist(t *testing.T) {
 }
 
 func TestIgnoresQUIC(t *testing.T) {
-	agent := NewAgent(DefaultConfig(), testKeys{1, []byte("k")}, nopOutput{}, 41641)
+	agent, err := NewAgent(DefaultConfig(), testKeys{1, []byte("k")}, nopOutput{}, 41641)
+	if err != nil {
+		t.Fatal(err)
+	}
 	src := netip.MustParseAddrPort("198.51.100.1:443")
 	short := make([]byte, 1200)
 	short[0] = 0x40
@@ -544,25 +570,78 @@ func TestPathMaintenance(t *testing.T) {
 	a.agent.Connect(2, s.now)
 	b.agent.NoteActivity(1, s.now)
 	s.run(3 * time.Second)
-	if p, _ := a.agent.Path(2, s.now); !p.Valid || !p.Trusted {
-		t.Fatalf("no trusted path: %+v", p)
+	if p, _ := a.agent.Path(2); !p.Valid() {
+		t.Fatalf("no path: %+v", p)
 	}
 	for i := range 10 {
 		a.agent.NoteActivity(2, s.now)
 		b.agent.NoteActivity(1, s.now)
 		s.run(2 * time.Second)
-		if p, _ := a.agent.Path(2, s.now); !p.Trusted {
-			t.Fatalf("path lost trust while active at step %d", i)
+		if p, _ := a.agent.Path(2); !p.Valid() {
+			t.Fatalf("path lost while active at step %d", i)
 		}
 	}
 	s.run(time.Minute)
-	if p, _ := a.agent.Path(2, s.now); !p.Valid || p.Trusted {
-		t.Fatalf("after idle: %+v", p)
+	if p, _ := a.agent.Path(2); p.Valid() {
+		t.Fatalf("path kept after idle: %+v", p)
+	}
+	if last := a.paths[len(a.paths)-1]; last.Valid() {
+		t.Fatalf("loss not reported: %+v", last)
+	}
+	a.agent.Connect(2, s.now)
+	b.agent.NoteActivity(1, s.now)
+	s.run(3 * time.Second)
+	if p, _ := a.agent.Path(2); !p.Valid() {
+		t.Fatal("no path after resuming")
+	}
+}
+
+func TestUnvouchedSprayTarget(t *testing.T) {
+	block := symmetric("203.0.113.2", allocRandom)
+	block.blockLow, block.blockSize = 20480, 1024
+	s := newSim(t, 3)
+	config := DefaultConfig()
+	a := s.addNode(1, "10.0.1.2", cone("203.0.113.1", FilterAddressPortDependent), config)
+	b := s.addNode(2, "10.0.2.2", block, config)
+	b.noVouch = true
+	s.observe(a, observers...)
+	s.observe(b, observers...)
+	a.agent.SetRelayRTT(2, 2*s.relayDelay)
+	b.agent.SetRelayRTT(1, 2*s.relayDelay)
+	a.agent.Connect(2, s.now)
+	b.agent.NoteActivity(1, s.now)
+	s.run(20 * time.Second)
+	if a.packets > 300 {
+		t.Fatalf("easy side sprayed %d probes at an outside IP the hub never vouched for", a.packets)
+	}
+}
+
+func TestPrivateObserverIgnored(t *testing.T) {
+	agent, err := NewAgent(DefaultConfig(), testKeys{1, []byte("k")}, nopOutput{}, 41641)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	agent.AddObservation(Observation{Observer: netip.MustParseAddrPort("192.0.2.1:3478"), Mapped: netip.MustParseAddrPort("203.0.113.1:41641"), At: now})
+	agent.AddObservation(Observation{Observer: netip.MustParseAddrPort("192.0.2.2:3478"), Mapped: netip.MustParseAddrPort("203.0.113.1:41641"), At: now})
+	keys := testKeys{2, []byte("k")}
+	tx := TxID{1}
+	agent.sent[tx] = sentPing{peer: 2, socket: MainSocket, to: netip.MustParseAddrPort("192.168.1.20:41641"), at: now}
+	pong, err := Encode(keys, 1, Message{Type: MsgPong, TxID: tx, Observed: netip.MustParseAddrPort("192.168.1.10:41641")}, 0, rand.NewChaCha8([32]byte{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent.HandlePacket(MainSocket, netip.MustParseAddrPort("192.168.1.20:41641"), pong, now)
+	if !agent.Profile().Easy() {
+		t.Fatalf("LAN pong changed profile: %+v", agent.Profile())
+	}
+	if p, _ := agent.Path(2); !p.Valid() {
+		t.Fatal("LAN pong did not make a path")
 	}
 }
 
 func TestBirthdayBudget(t *testing.T) {
-	block := symmetric("203.0.113.2", AllocRandom)
+	block := symmetric("203.0.113.2", allocRandom)
 	block.blockLow, block.blockSize = 20480, 1024
 	sc := scenario{a: cone("203.0.113.1", FilterAddressPortDependent), b: block, within: 20 * time.Second}
 	a, b, stage := runScenario(t, sc, 3)
