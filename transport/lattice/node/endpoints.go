@@ -54,7 +54,7 @@ func (pu *puncher) endpoints(from wire.ID, body []byte) {
 	pu.access.Lock()
 	defer pu.access.Unlock()
 	if p := pu.byShort[from.Short()]; !pu.closed && p != nil && p.id == from {
-		pu.agent.SetRemote(from.Short(), candidates, profile)
+		pu.setRemoteLocked(from.Short(), candidates, profile)
 		pu.scheduleLocked()
 	}
 }
