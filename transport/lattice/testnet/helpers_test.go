@@ -79,7 +79,7 @@ func runEcho() error {
 }
 
 // runProbe sends numbered datagrams through the SOCKS inbound and prints
-// "stats <sent> <received>" lines; a reply counts once per sequence number.
+// "stats <sent> <received>" lines, plus "reply <unix ns>" for each first reply.
 func runProbe() error {
 	target, err := net.ResolveUDPAddr("udp4", os.Getenv("PROBE_TARGET"))
 	if err != nil {
@@ -111,6 +111,7 @@ func runProbe() error {
 				if seq := binary.BigEndian.Uint64(buffer); !seen[seq] {
 					seen[seq] = true
 					received.Add(1)
+					fmt.Printf("reply %d\n", time.Now().UnixNano())
 				}
 			}
 		}

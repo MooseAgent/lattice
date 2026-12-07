@@ -119,6 +119,32 @@ func (w *world) requireConnected(within time.Duration) time.Duration {
 	return time.Since(start)
 }
 
+// outage watches echo replies for a while after an event at t0 and returns the
+// longest silence between replies (counting from the last one before t0), and
+// how long after t0 that silence ended. Replies in flight at t0 do not end it.
+func (w *world) outage(t0 time.Time, settle time.Duration) (gap, resumed time.Duration) {
+	w.t.Helper()
+	time.Sleep(time.Until(t0.Add(settle)))
+	w.replyAccess.Lock()
+	defer w.replyAccess.Unlock()
+	var last time.Time
+	for _, r := range w.replies {
+		if !r.After(t0) {
+			last = r
+			continue
+		}
+		if !last.IsZero() && r.Sub(last) > gap {
+			gap, resumed = r.Sub(last), r.Sub(t0)
+		}
+		last = r
+	}
+	if last.Before(t0) {
+		w.t.Fatalf("no echo reply within %v of the event", settle)
+	}
+	w.t.Logf("longest silence %v, ended %v after the event", gap.Round(time.Millisecond), resumed.Round(time.Millisecond))
+	return gap, resumed
+}
+
 func (w *world) requireRelayedFor(d time.Duration) {
 	w.t.Helper()
 	var last verdict
@@ -208,30 +234,70 @@ func TestSymmetricToSymmetric(t *testing.T) {
 	w.requireDelivery(1)
 }
 
+var (
+	wifiLink = shape{DelayMs: 10}
+	cellLink = shape{DelayMs: 40, JitterMs: 5}
+	homeLink = shape{DelayMs: 10}
+)
+
 // a moves from wifi to cellular: b now sees a new public address and port.
 func TestNetworkSwitch(t *testing.T) {
-	w := newWorld(t, []network{behind(aWifi, natCone), behind(aCell, natCone)}, behind(bHome, natCone))
+	w := newWorld(t,
+		[]network{shaped(behind(aWifi, natCone), wifiLink, wifiLink), shaped(behind(aCell, natCone), cellLink, cellLink)},
+		shaped(behind(bHome, natCone), homeLink, homeLink))
 	w.requireConnected(10 * time.Second)
 	w.requireDirect(30*time.Second, "a-wifi")
+	t0 := time.Now()
 	w.switchNetwork("a-wifi", "a-cell")
-	t.Log("switched a from wifi to cellular")
-	t.Logf("replies again after %v", w.requireConnected(20*time.Second))
+	// sing-tun reports the new default interface 1 s after the last netlink event
+	if gap, _ := w.outage(t0, 10*time.Second); gap > 1500*time.Millisecond {
+		t.Errorf("switch interrupted traffic for %v, want at most 1.5 s", gap)
+	}
 	t.Logf("direct over cellular after %v", w.requireDirect(60*time.Second, "a-cell"))
 	w.requireDelivery(1)
 }
 
-// a's access link goes dark for longer than the 6.5 s trust window, then returns.
-func TestLinkFlap(t *testing.T) {
-	w := newWorld(t, []network{behind(aWifi, natCone)}, behind(bHome, natCone))
+// a carrier NAT loses its state with no interface event: the hub connection
+// dies silently while the network still works.
+func TestNATStateLoss(t *testing.T) {
+	w := newWorld(t,
+		[]network{shaped(behind(aWifi, natSymmetric), cellLink, cellLink)},
+		shaped(behind(bHome, natSymmetric), homeLink, homeLink))
 	w.requireConnected(10 * time.Second)
-	w.requireDirect(30*time.Second, "")
-	w.setLink("a-wifi", shape{Blackhole: true}, shape{Blackhole: true})
-	time.Sleep(10 * time.Second)
-	w.setLink("a-wifi", shape{}, shape{})
-	t.Log("link restored after 10 s")
-	t.Logf("replies again after %v", w.requireConnected(30*time.Second))
-	t.Logf("direct again after %v", w.requireDirect(45*time.Second, ""))
+	w.requireRelayedFor(5 * time.Second)
+	t0 := time.Now()
+	w.loseNATState("a-wifi")
+	if _, resumed := w.outage(t0, 10*time.Second); resumed > 3*time.Second {
+		t.Errorf("traffic took %v to resume after the NAT lost its state, want at most 3 s", resumed)
+	}
 	w.requireDelivery(1)
+}
+
+// a's access link goes dark with no interface event for longer than the 6.5 s
+// trust window, then returns. Behind symmetric NATs only the hub link can recover.
+func TestLinkFlap(t *testing.T) {
+	for _, nat := range []natKind{natCone, natSymmetric} {
+		t.Run(nat.String(), func(t *testing.T) {
+			w := newWorld(t,
+				[]network{shaped(behind(aWifi, nat), cellLink, cellLink)},
+				shaped(behind(bHome, nat), homeLink, homeLink))
+			w.requireConnected(10 * time.Second)
+			if nat == natCone {
+				w.requireDirect(30*time.Second, "")
+			}
+			w.setLink("a-wifi", shape{Blackhole: true}, shape{Blackhole: true})
+			time.Sleep(10 * time.Second)
+			t1 := time.Now()
+			w.setLink("a-wifi", cellLink, cellLink)
+			if _, resumed := w.outage(t1, 10*time.Second); resumed > 2*time.Second {
+				t.Errorf("traffic took %v to resume after the link returned, want at most 2 s", resumed)
+			}
+			if nat == natCone {
+				t.Logf("direct again after %v", w.requireDirect(45*time.Second, ""))
+			}
+			w.requireDelivery(1)
+		})
+	}
 }
 
 func TestLinkConditions(t *testing.T) {
