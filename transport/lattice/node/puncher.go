@@ -46,6 +46,9 @@ type puncher struct {
 	byShort     map[uint32]*peer
 	stunServers []string
 	stunPending map[stun.TxID]stunRequest
+	remotes     map[uint32]endpointReport
+	mapped      bool
+	stale       bool
 	mainPort    uint16
 
 	reportPending bool
@@ -72,6 +75,7 @@ func newPuncher(n *Node, options Options) (*puncher, error) {
 		sockets:     make(map[punch.SocketID]*socket),
 		byShort:     make(map[uint32]*peer),
 		stunPending: make(map[stun.TxID]stunRequest),
+		remotes:     make(map[uint32]endpointReport),
 	}
 	if pu.localAddrs == nil {
 		pu.localAddrs = interfaceAddrs
@@ -83,22 +87,59 @@ func newPuncher(n *Node, options Options) (*puncher, error) {
 }
 
 func (pu *puncher) start() error {
+	pu.timer = time.AfterFunc(time.Hour, pu.tick)
+	if err := pu.rebuild(); err != nil {
+		return err
+	}
+	pu.node.goroutine(pu.refreshLoop)
+	return nil
+}
+
+// rebuild replaces every socket and the agent. After a network change sing-box has
+// closed the old sockets (they are tracked connections), or they face a dead path.
+func (pu *puncher) rebuild() error {
+	pu.access.Lock()
+	old := pu.sockets
+	pu.sockets = make(map[punch.SocketID]*socket)
+	pu.nextSocket = 0
+	pu.access.Unlock()
+	// outside the lock: closing waits for QUIC's reader, which may wait for us in intercept
+	for _, s := range old {
+		s.close()
+	}
 	pu.access.Lock()
 	defer pu.access.Unlock()
+	if pu.closed {
+		return net.ErrClosed
+	}
 	main, err := pu.openSocketLocked(pu.listenPort)
+	pu.stale = err != nil
 	if err != nil {
 		return E.Cause(err, "listen direct UDP")
 	}
 	if addr, ok := main.conn.LocalAddr().(*net.UDPAddr); ok {
 		pu.mainPort = uint16(addr.Port)
 	}
-	pu.agent, err = punch.NewAgent(pu.config, pu.node.id.Short(), pu, pu.mainPort)
+	agent, err := punch.NewAgent(pu.config, pu.node.id.Short(), pu, pu.mainPort)
 	if err != nil {
 		return err
 	}
-	pu.timer = time.AfterFunc(time.Hour, pu.tick)
-	pu.node.goroutine(pu.refreshLoop)
+	for short, r := range pu.remotes {
+		agent.SetRemote(short, r.candidates, r.profile)
+	}
+	pu.agent = agent
+	clear(pu.stunPending)
+	pu.reported = endpointReport{}
+	for _, p := range pu.byShort {
+		p.pathChanged(punch.Path{})
+	}
+	pu.scheduleLocked()
 	return nil
+}
+
+func (pu *puncher) setRemoteLocked(short uint32, candidates []punch.Candidate, profile punch.Profile) {
+	pu.remotes[short] = endpointReport{candidates: candidates, profile: profile}
+	pu.agent.SetRemote(short, candidates, profile)
 }
 
 func (pu *puncher) close() {
@@ -126,7 +167,7 @@ func (pu *puncher) openSocketLocked(port uint16) (*socket, error) {
 	s := &socket{id: id, conn: conn}
 	s.transport = &quic.Transport{
 		Conn:              conn,
-		PacketInterceptor: func(b []byte, addr net.Addr, _ quic.PacketInfo) bool { return pu.intercept(id, b, addr) },
+		PacketInterceptor: func(b []byte, addr net.Addr, _ quic.PacketInfo) bool { return pu.intercept(s, b, addr) },
 	}
 	listener, err := s.transport.Listen(n.serverTLS(), quicConfig())
 	if err != nil {
@@ -156,8 +197,8 @@ func addrPortOf(addr net.Addr) netip.AddrPort {
 }
 
 // runs on QUIC's read goroutine for every datagram on a direct socket.
-func (pu *puncher) intercept(id punch.SocketID, b []byte, addr net.Addr) bool {
-	src := addrPortOf(addr)
+func (pu *puncher) intercept(s *socket, b []byte, addr net.Addr) bool {
+	id, src := s.id, addrPortOf(addr)
 	if stun.Is(b) {
 		pu.stunReply(id, src, b)
 		return true
@@ -167,7 +208,7 @@ func (pu *puncher) intercept(id punch.SocketID, b []byte, addr net.Addr) bool {
 	}
 	pu.access.Lock()
 	defer pu.access.Unlock()
-	if pu.closed {
+	if pu.closed || pu.sockets[id] != s {
 		return true
 	}
 	consumed := pu.agent.HandlePacket(id, src, b, time.Now())
@@ -207,6 +248,12 @@ func (pu *puncher) refreshLoop() {
 		case <-stunTicker.C:
 			pu.sendSTUN()
 		case <-candidates.C:
+			pu.access.Lock()
+			stale := pu.stale
+			pu.access.Unlock()
+			if stale {
+				pu.rebind()
+			}
 			pu.updateCandidates()
 		case <-pu.node.ctx.Done():
 			return
@@ -253,6 +300,7 @@ func interfaceAddrs() []netip.Addr {
 func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 	pu.access.Lock()
 	pu.stunServers = slices.Clone(m.STUN)
+	pu.mapped = true
 	clear(pu.byShort)
 	now := time.Now()
 	for _, p := range pu.node.peers {
@@ -265,10 +313,11 @@ func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 		if err != nil {
 			pu.node.logger.Debug("bad endpoints for ", describe(info.Node), ": ", err)
 		}
-		pu.agent.SetRemote(p.id.Short(), candidates, profile)
+		pu.setRemoteLocked(p.id.Short(), candidates, profile)
 	}
 	if !pu.closed {
 		for _, p := range removed {
+			delete(pu.remotes, p.id.Short())
 			pu.agent.RemovePeer(p.id.Short())
 		}
 	}
@@ -277,12 +326,9 @@ func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 }
 
 func (pu *puncher) rebind() {
-	pu.access.Lock()
-	if !pu.closed {
-		pu.agent.ClearObservations()
-		pu.reportSoonLocked()
+	if err := pu.rebuild(); err != nil {
+		pu.node.logger.Warn("rebind direct UDP: ", err)
 	}
-	pu.access.Unlock()
 	pu.refreshNow()
 }
 

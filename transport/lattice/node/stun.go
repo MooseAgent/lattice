@@ -4,7 +4,9 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/punch"
@@ -28,36 +30,45 @@ func defaultLookup(ctx context.Context, host string) ([]netip.Addr, error) {
 }
 
 // one IPv4 and one IPv6 target per server; Classify uses IPv4, both give candidates.
+// Servers resolve in parallel, so one dead name cannot delay the others.
 func (pu *puncher) resolveSTUN(servers []string) []netip.AddrPort {
+	results := make([][]netip.AddrPort, len(servers))
+	var wg sync.WaitGroup
+	for i, server := range servers {
+		wg.Go(func() { results[i] = pu.resolveOne(server) })
+	}
+	wg.Wait()
+	return slices.Concat(results...)
+}
+
+func (pu *puncher) resolveOne(server string) []netip.AddrPort {
+	host, portText, err := net.SplitHostPort(server)
+	if err != nil {
+		return nil
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		return nil
+	}
+	addrs := []netip.Addr{}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addrs = append(addrs, addr)
+	} else {
+		ctx, cancel := context.WithTimeout(pu.node.ctx, stunTimeout/2)
+		addrs, err = pu.lookup(ctx, host)
+		cancel()
+		if err != nil {
+			pu.node.logger.Debug("resolve STUN server ", host, ": ", err)
+			return nil
+		}
+	}
 	var targets []netip.AddrPort
-	for _, server := range servers {
-		host, portText, err := net.SplitHostPort(server)
-		if err != nil {
-			continue
-		}
-		port, err := strconv.ParseUint(portText, 10, 16)
-		if err != nil {
-			continue
-		}
-		addrs := []netip.Addr{}
-		if addr, err := netip.ParseAddr(host); err == nil {
-			addrs = append(addrs, addr)
-		} else {
-			ctx, cancel := context.WithTimeout(pu.node.ctx, stunTimeout/2)
-			addrs, err = pu.lookup(ctx, host)
-			cancel()
-			if err != nil {
-				pu.node.logger.Debug("resolve STUN server ", host, ": ", err)
-				continue
-			}
-		}
-		var have4, have6 bool
-		for _, addr := range addrs {
-			addr = addr.Unmap()
-			if addr.Is4() && !have4 || addr.Is6() && !have6 {
-				have4, have6 = have4 || addr.Is4(), have6 || addr.Is6()
-				targets = append(targets, netip.AddrPortFrom(addr, uint16(port)))
-			}
+	var have4, have6 bool
+	for _, addr := range addrs {
+		addr = addr.Unmap()
+		if addr.Is4() && !have4 || addr.Is6() && !have6 {
+			have4, have6 = have4 || addr.Is4(), have6 || addr.Is6()
+			targets = append(targets, netip.AddrPortFrom(addr, uint16(port)))
 		}
 	}
 	return targets
@@ -65,9 +76,10 @@ func (pu *puncher) resolveSTUN(servers []string) []netip.AddrPort {
 
 func (pu *puncher) sendSTUN() {
 	pu.access.Lock()
-	main, servers := pu.sockets[punch.MainSocket], pu.stunServers
+	main, servers, mapped := pu.sockets[punch.MainSocket], pu.stunServers, pu.mapped
 	pu.access.Unlock()
-	if main == nil {
+	// until the netmap arrives we do not know which servers the hub wants us to use
+	if main == nil || !mapped {
 		return
 	}
 	if len(servers) == 0 {
