@@ -97,6 +97,9 @@ type world struct {
 	sent   atomic.Uint64
 	recv   atomic.Uint64
 
+	replyAccess sync.Mutex
+	replies     []time.Time
+
 	networks  map[string]network
 	aNetworks []string
 	procs     []*exec.Cmd
@@ -229,7 +232,8 @@ func newWorld(t *testing.T, aNets []network, bNet network) *world {
 			if primary {
 				w.sh("ip", "-n", w.ns(client), "route", "add", "default", "via", n.lan+".1")
 			}
-			w.sh("ip", "netns", "exec", w.ns(attachNS), "sysctl", "-q", "net.ipv4.ip_forward=1")
+			// tcp_loose=0: a flow whose state the NAT lost is not picked up again mid-stream
+			w.sh("ip", "netns", "exec", w.ns(attachNS), "sysctl", "-q", "net.ipv4.ip_forward=1", "net.netfilter.nf_conntrack_tcp_loose=0")
 			mapping := ""
 			if n.nat == natSymmetric {
 				mapping = "fully-random"
@@ -241,6 +245,10 @@ func newWorld(t *testing.T, aNets []network, bNet network) *world {
 		type filter hook input priority filter;
 		iifname "wan" ct state established,related accept
 		iifname "wan" counter name "unsolicited" drop
+	}
+	chain through {
+		type filter hook forward priority filter;
+		ct state invalid drop
 	}
 }`, mapping))
 		}
@@ -325,9 +333,14 @@ func newWorld(t *testing.T, aNets []network, bNet network) *world {
 	w.start = time.Now()
 	w.helper("a", "probe", []string{"PROBE_SOCKS=" + socksAddr, "PROBE_TARGET=" + meshB + ":" + echoPort}, nil, lines(func(line string) {
 		var sent, recv uint64
+		var at int64
 		if _, err := fmt.Sscanf(line, "stats %d %d", &sent, &recv); err == nil {
 			w.sent.Store(sent)
 			w.recv.Store(recv)
+		} else if _, err = fmt.Sscanf(line, "reply %d", &at); err == nil {
+			w.replyAccess.Lock()
+			w.replies = append(w.replies, time.Unix(0, at))
+			w.replyAccess.Unlock()
 		}
 	}))
 	t.Logf("world %s: a behind %v, b behind %s; logs in %s", w.prefix, aNets[0].nat, bNet.nat, w.dir)
@@ -395,6 +408,12 @@ func (w *world) switchNetwork(from, to string) {
 	w.sh("ip", "-n", w.ns("a"), "addr", "flush", "dev", fromIf)
 	w.sh("ip", "-n", w.ns("a"), "link", "set", fromIf, "down")
 	w.sh("ip", "-n", w.ns("a"), "route", "replace", "default", "via", w.networks[to].lan+".1", "dev", toIf)
+}
+
+// loseNATState flushes a NAT's connection table, as when a carrier NAT reboots or
+// times out a mapping: established flows die without any signal to either end.
+func (w *world) loseNATState(link string) {
+	w.sh("ip", "netns", "exec", w.ns("nat-"+link), "conntrack", "-F")
 }
 
 func (w *world) unsolicitedDrops(link string) uint64 {
