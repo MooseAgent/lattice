@@ -46,13 +46,14 @@ type puncher struct {
 	byShort     map[uint32]*peer
 	stunServers []string
 	stunPending map[stun.TxID]stunRequest
-	remotes     map[uint32]endpointReport
+	remotes     map[uint32]wire.Endpoints
+	epoch       uint64
 	mapped      bool
 	stale       bool
 	mainPort    uint16
 
 	reportPending bool
-	reported      endpointReport
+	reported      wire.Endpoints
 	closed        bool
 }
 
@@ -75,7 +76,7 @@ func newPuncher(n *Node, options Options) (*puncher, error) {
 		sockets:     make(map[punch.SocketID]*socket),
 		byShort:     make(map[uint32]*peer),
 		stunPending: make(map[stun.TxID]stunRequest),
-		remotes:     make(map[uint32]endpointReport),
+		remotes:     make(map[uint32]wire.Endpoints),
 	}
 	if pu.localAddrs == nil {
 		pu.localAddrs = interfaceAddrs
@@ -125,11 +126,12 @@ func (pu *puncher) rebuild() error {
 		return err
 	}
 	for short, r := range pu.remotes {
-		agent.SetRemote(short, r.candidates, r.profile)
+		agent.SetRemote(short, r.Candidates, r.Profile)
 	}
 	pu.agent = agent
+	pu.epoch = max(uint64(time.Now().UnixNano()), pu.epoch+1)
 	clear(pu.stunPending)
-	pu.reported = endpointReport{}
+	pu.reported = wire.Endpoints{}
 	for _, p := range pu.byShort {
 		p.pathChanged(punch.Path{})
 	}
@@ -137,9 +139,22 @@ func (pu *puncher) rebuild() error {
 	return nil
 }
 
-func (pu *puncher) setRemoteLocked(short uint32, candidates []punch.Candidate, profile punch.Profile) {
-	pu.remotes[short] = endpointReport{candidates: candidates, profile: profile}
-	pu.agent.SetRemote(short, candidates, profile)
+func (pu *puncher) setRemoteLocked(short uint32, e wire.Endpoints) {
+	last := pu.remotes[short]
+	switch {
+	case e.Epoch == 0:
+		e.Epoch = last.Epoch
+	case e.Epoch < last.Epoch:
+		return
+	case e.Epoch > last.Epoch && last.Epoch != 0:
+		// peer replaced its sockets: whatever path we hold to it is dead
+		pu.agent.RemovePeer(short)
+		if p := pu.byShort[short]; p != nil {
+			p.pathChanged(punch.Path{})
+		}
+	}
+	pu.remotes[short] = e
+	pu.agent.SetRemote(short, e.Candidates, e.Profile)
 }
 
 func (pu *puncher) close() {
@@ -309,11 +324,11 @@ func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 			continue
 		}
 		info := p.info.Load()
-		candidates, profile, err := wire.DecodeEndpoints(info.Endpoints, now)
+		e, err := wire.DecodeEndpoints(info.Endpoints, now)
 		if err != nil {
 			pu.node.logger.Debug("bad endpoints for ", describe(info.Node), ": ", err)
 		}
-		pu.setRemoteLocked(p.id.Short(), candidates, profile)
+		pu.setRemoteLocked(p.id.Short(), e)
 	}
 	if !pu.closed {
 		for _, p := range removed {

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,9 +20,12 @@ const (
 	hubWriteTimeout  = 10 * time.Second
 	hubBackoffMin    = time.Second
 	hubBackoffMax    = 30 * time.Second
-	hubStableSession = 30 * time.Second
+	hubStableSession = 5 * time.Second
 	hubSendQueue     = 1024
 	hubEarlyFrames   = 256
+	hubFrameMaxAge   = time.Second
+	hubSilenceMin    = time.Second
+	hubWatchdogTick  = 100 * time.Millisecond
 )
 
 type hubHandler interface {
@@ -32,35 +36,76 @@ type hubHandler interface {
 	hubConnected()
 }
 
+type queued struct {
+	frame []byte
+	at    time.Time
+}
+
 type hubLink struct {
 	node    *Node
 	handler hubHandler
 	dial    func(ctx context.Context) (net.Conn, error)
-	outbox  chan []byte
+	outbox  chan queued
+	kick    chan struct{}
 	rtt     atomic.Int64
+	rttVar  atomic.Int64
 	up      atomic.Bool
-	conn    atomic.Pointer[net.Conn]
-}
-
-func (h *hubLink) reset() {
-	if conn := h.conn.Load(); conn != nil {
-		(*conn).Close()
-	}
+	owed    atomic.Int64
+	cancel  atomic.Pointer[context.CancelFunc]
+	carry   *queued // taken by a writer that died before sending it; sessions run one at a time
 }
 
 func newHubLink(node *Node, handler hubHandler, dial func(context.Context) (net.Conn, error)) *hubLink {
-	return &hubLink{node: node, handler: handler, dial: dial, outbox: make(chan []byte, hubSendQueue)}
+	return &hubLink{
+		node: node, handler: handler, dial: dial,
+		outbox: make(chan queued, hubSendQueue),
+		kick:   make(chan struct{}, 1),
+	}
+}
+
+// reset drops the session or dial in progress and redials at once.
+func (h *hubLink) reset() {
+	select {
+	case h.kick <- struct{}{}:
+	default:
+	}
+	if cancel := h.cancel.Load(); cancel != nil {
+		(*cancel)()
+	}
 }
 
 func (h *hubLink) RTT() time.Duration { return time.Duration(h.rtt.Load()) }
 
-// frames queued while dialing leave right after the hello, so startup data is not lost.
+// sampleRTT keeps a smoothed RTT and its variation as TCP does (RFC 6298).
+func (h *hubLink) sampleRTT(sample time.Duration) {
+	srtt, rttVar := time.Duration(h.rtt.Load()), time.Duration(h.rttVar.Load())
+	if srtt == 0 {
+		srtt, rttVar = sample, sample/2
+	} else {
+		rttVar = (3*rttVar + (srtt - sample).Abs()) / 4
+		srtt = (7*srtt + sample) / 8
+	}
+	h.rtt.Store(int64(srtt))
+	h.rttVar.Store(int64(rttVar))
+}
+
+// silenceBudget is how long the hub may stay quiet while we wait on it. A lossy
+// link stalls the stream now and then, which widens the budget like a TCP RTO.
+func (h *hubLink) silenceBudget() time.Duration {
+	return max(hubSilenceMin, h.RTT()+4*time.Duration(h.rttVar.Load()))
+}
+
+// frames queued while down leave right after the next hello, unless older than
+// hubFrameMaxAge by then; past hubEarlyFrames the oldest are dropped.
 func (h *hubLink) enqueue(frame []byte) bool {
 	if !h.up.Load() && len(h.outbox) >= hubEarlyFrames {
-		return false
+		select {
+		case <-h.outbox:
+		default:
+		}
 	}
 	select {
-	case h.outbox <- frame:
+	case h.outbox <- queued{frame, time.Now()}:
 		return true
 	default:
 		return false
@@ -88,20 +133,26 @@ func (h *hubLink) run(ctx context.Context) {
 			return
 		}
 		if time.Since(started) > hubStableSession {
-			backoff = hubBackoffMin
+			backoff = 0
 		}
 		if rejected, ok := err.(rejectError); ok {
 			h.node.logger.Error("hub rejected this client: ", string(rejected))
 			backoff = hubBackoffMax
-		} else {
-			h.node.logger.Warn("hub connection: ", err, "; retrying in ", backoff)
 		}
 		select {
+		case <-h.kick:
+			backoff = 0
+		default:
+		}
+		h.node.logger.Warn("hub connection: ", err, "; retrying in ", backoff)
+		select {
 		case <-time.After(backoff):
+		case <-h.kick:
+			backoff = 0
 		case <-ctx.Done():
 			return
 		}
-		backoff = min(backoff*2, hubBackoffMax)
+		backoff = min(max(backoff*2, hubBackoffMin), hubBackoffMax)
 	}
 }
 
@@ -110,26 +161,31 @@ type rejectError string
 func (e rejectError) Error() string { return "rejected: " + string(e) }
 
 func (h *hubLink) session(ctx context.Context) error {
-	conn, err := h.dial(ctx)
+	sessionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	h.cancel.Store(&cancel)
+	defer h.cancel.Store(nil)
+	conn, err := h.dial(sessionCtx)
 	if err != nil {
 		return E.Cause(err, "dial")
 	}
 	defer conn.Close()
-	h.conn.Store(&conn)
-	defer h.conn.Store(nil)
+	context.AfterFunc(sessionCtx, func() { conn.Close() })
 	conn.SetWriteDeadline(time.Now().Add(hubWriteTimeout))
 	if _, err = conn.Write(wire.AppendFrame(nil, wire.FrameHello, wire.SealHello(h.node.id, h.node.key))); err != nil {
 		return E.Cause(err, "hello")
 	}
-	sessionCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	context.AfterFunc(sessionCtx, func() { conn.Close() })
+	h.owed.Store(0)
 	h.up.Store(true)
+	probe := make(chan struct{}, 1)
+	var writer sync.WaitGroup
+	writer.Go(func() { h.writeLoop(sessionCtx, conn, probe) })
 	defer func() {
+		cancel()
+		writer.Wait()
 		h.up.Store(false)
-		h.drain()
 	}()
-	go h.writeLoop(sessionCtx, conn)
+	go h.watchdog(sessionCtx, conn, probe)
 	h.handler.hubConnected()
 
 	reader := bufio.NewReader(conn)
@@ -139,6 +195,7 @@ func (h *hubLink) session(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		h.owed.Store(0)
 		switch frame.Type {
 		case wire.FrameReject:
 			return rejectError(frame.Body)
@@ -162,49 +219,90 @@ func (h *hubLink) session(ctx context.Context) error {
 			}
 		case wire.FramePong:
 			if len(frame.Body) == 8 {
-				sent := time.Unix(0, int64(binary.BigEndian.Uint64(frame.Body)))
-				h.rtt.Store(int64(time.Since(sent)))
+				h.sampleRTT(time.Since(time.Unix(0, int64(binary.BigEndian.Uint64(frame.Body)))))
 			}
 		}
 	}
 }
 
-func (h *hubLink) drain() {
-	for {
-		select {
-		case <-h.outbox:
-		default:
-			return
-		}
-	}
-}
-
-func (h *hubLink) writeLoop(ctx context.Context, conn net.Conn) {
+func (h *hubLink) writeLoop(ctx context.Context, conn net.Conn, probe <-chan struct{}) {
 	ping := time.NewTicker(hubPingInterval)
 	defer ping.Stop()
 	write := func(frame []byte) bool {
 		conn.SetWriteDeadline(time.Now().Add(hubWriteTimeout))
-		_, err := conn.Write(frame)
-		return err == nil
+		if _, err := conn.Write(frame); err != nil {
+			conn.Close()
+			return false
+		}
+		h.owed.CompareAndSwap(0, time.Now().UnixNano())
+		return true
+	}
+	send := func(item queued) bool {
+		if time.Since(item.at) > hubFrameMaxAge {
+			return true
+		}
+		if ctx.Err() == nil && write(item.frame) {
+			return true
+		}
+		h.carry = &item
+		return false
 	}
 	if !write(pingFrame()) {
-		conn.Close()
 		return
 	}
+	if item := h.carry; item != nil {
+		h.carry = nil
+		if !send(*item) {
+			return
+		}
+	}
 	for {
+		var ok bool
 		select {
-		case frame := <-h.outbox:
-			if !write(frame) {
-				conn.Close()
-				return
-			}
+		case item := <-h.outbox:
+			ok = send(item)
 		case <-ping.C:
-			if !write(pingFrame()) {
-				conn.Close()
-				return
-			}
+			ok = write(pingFrame())
+		case <-probe:
+			ok = write(pingFrame())
 		case <-ctx.Done():
 			return
+		}
+		if !ok {
+			return
+		}
+	}
+}
+
+// watchdog catches a path that died without an error: when something sent has
+// gone unanswered for one silence budget it pings, and after two it gives up.
+func (h *hubLink) watchdog(ctx context.Context, conn net.Conn, probe chan<- struct{}) {
+	tick := time.NewTicker(hubWatchdogTick)
+	defer tick.Stop()
+	var probed int64
+	for {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return
+		}
+		owed := h.owed.Load()
+		if owed == 0 {
+			continue
+		}
+		silent := time.Since(time.Unix(0, owed))
+		budget := h.silenceBudget()
+		if silent > 2*budget {
+			h.node.logger.Warn("hub silent for ", silent.Round(time.Millisecond), ", reconnecting")
+			conn.Close()
+			return
+		}
+		if silent > budget && probed != owed {
+			probed = owed
+			select {
+			case probe <- struct{}{}:
+			default:
+			}
 		}
 	}
 }

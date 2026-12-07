@@ -17,6 +17,16 @@ type signalJSON struct {
 type endpointsJSON struct {
 	Candidates []candidateJSON `json:"candidates"`
 	Profile    profileJSON     `json:"profile"`
+	Epoch      uint64          `json:"epoch,omitempty"`
+}
+
+// Endpoints is what a node reports about reaching it directly. Epoch grows each
+// time the node replaces its sockets, so peers know paths to the old ones are dead;
+// zero means unknown.
+type Endpoints struct {
+	Candidates []punch.Candidate
+	Profile    punch.Profile
+	Epoch      uint64
 }
 
 type candidateJSON struct {
@@ -65,9 +75,10 @@ func DecodeSignal(b []byte) (punch.Signal, error) {
 	return punch.Signal{Attempt: in.Attempt, Reply: in.Reply}, nil
 }
 
-func EncodeEndpoints(candidates []punch.Candidate, p punch.Profile, now time.Time) ([]byte, error) {
-	var out endpointsJSON
-	for _, c := range candidates[:min(len(candidates), MaxCandidates)] {
+func EncodeEndpoints(e Endpoints, now time.Time) ([]byte, error) {
+	out := endpointsJSON{Epoch: e.Epoch}
+	p := e.Profile
+	for _, c := range e.Candidates[:min(len(e.Candidates), MaxCandidates)] {
 		out.Candidates = append(out.Candidates, candidateJSON{Addr: c.Addr, Kind: c.Kind})
 	}
 	out.Profile = profileJSON{Filtering: p.Filtering, Outside: p.OutsideIP, IPVaries: p.IPVaries, Lifetime: p.Lifetime}
@@ -88,19 +99,19 @@ func EncodeEndpoints(candidates []punch.Candidate, p punch.Profile, now time.Tim
 }
 
 // empty input means the peer's endpoints are unknown.
-func DecodeEndpoints(b []byte, now time.Time) ([]punch.Candidate, punch.Profile, error) {
+func DecodeEndpoints(b []byte, now time.Time) (Endpoints, error) {
 	if len(b) == 0 {
-		return nil, punch.Profile{}, nil
+		return Endpoints{}, nil
 	}
 	if len(b) > MaxEndpointsSize {
-		return nil, punch.Profile{}, errors.New("lattice: endpoints too large")
+		return Endpoints{}, errors.New("lattice: endpoints too large")
 	}
 	var in endpointsJSON
 	if err := json.Unmarshal(b, &in); err != nil {
-		return nil, punch.Profile{}, err
+		return Endpoints{}, err
 	}
 	if len(in.Candidates) > MaxCandidates {
-		return nil, punch.Profile{}, errors.New("lattice: too many candidates")
+		return Endpoints{}, errors.New("lattice: too many candidates")
 	}
 	var candidates []punch.Candidate
 	for _, c := range in.Candidates {
@@ -117,10 +128,10 @@ func DecodeEndpoints(b []byte, now time.Time) ([]punch.Candidate, punch.Profile,
 	case mappingRandom:
 		profile.Mapping = punch.Dependent{Ports: punch.Random{Low: p.Low, Size: p.Size}}
 	default:
-		return nil, punch.Profile{}, errors.New("lattice: unknown mapping")
+		return Endpoints{}, errors.New("lattice: unknown mapping")
 	}
 	if err := profile.Validate(); err != nil {
-		return nil, punch.Profile{}, err
+		return Endpoints{}, err
 	}
-	return candidates, profile, nil
+	return Endpoints{Candidates: candidates, Profile: profile, Epoch: in.Epoch}, nil
 }
