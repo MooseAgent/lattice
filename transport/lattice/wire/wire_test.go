@@ -97,12 +97,12 @@ func TestEndpointsRoundTrip(t *testing.T) {
 	}
 	candidates := []punch.Candidate{{Addr: netip.MustParseAddrPort("192.168.1.2:41641"), Kind: punch.KindLocal}}
 	for i, p := range profiles {
-		b, err := EncodeEndpoints(candidates, p, sent)
+		b, err := EncodeEndpoints(Endpoints{Candidates: candidates, Profile: p, Epoch: uint64(i)}, sent)
 		if err != nil {
 			t.Fatal(err)
 		}
 		received := sent.Add(time.Hour)
-		gotCandidates, got, err := DecodeEndpoints(b, received)
+		e, err := DecodeEndpoints(b, received)
 		if err != nil {
 			t.Fatalf("case %d: %v", i, err)
 		}
@@ -112,14 +112,14 @@ func TestEndpointsRoundTrip(t *testing.T) {
 				p.Mapping = punch.Dependent{Ports: want}
 			}
 		}
-		if got != p || len(gotCandidates) != 1 || gotCandidates[0] != candidates[0] {
-			t.Fatalf("case %d: got %+v %+v", i, gotCandidates, got)
+		if e.Profile != p || e.Epoch != uint64(i) || len(e.Candidates) != 1 || e.Candidates[0] != candidates[0] {
+			t.Fatalf("case %d: got %+v", i, e)
 		}
 	}
-	if c, p, err := DecodeEndpoints(nil, sent); err != nil || c != nil || p != (punch.Profile{}) {
+	if e, err := DecodeEndpoints(nil, sent); err != nil || e.Candidates != nil || e.Profile != (punch.Profile{}) || e.Epoch != 0 {
 		t.Fatal("empty endpoints not treated as unknown")
 	}
-	if _, _, err := DecodeEndpoints([]byte(`{"profile":{"mapping":"random","low":20000,"size":1000,"outside":"203.0.113.4"}}`), sent); err == nil {
+	if _, err := DecodeEndpoints([]byte(`{"profile":{"mapping":"random","low":20000,"size":1000,"outside":"203.0.113.4"}}`), sent); err == nil {
 		t.Fatal("invalid profile accepted")
 	}
 }

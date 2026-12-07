@@ -1,0 +1,136 @@
+package node
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/transport/lattice/wire"
+
+	"github.com/stretchr/testify/require"
+)
+
+type nopHandler struct{ connected chan struct{} }
+
+func (nopHandler) hubNetmap(wire.Netmap)        {}
+func (nopHandler) hubRelay(wire.ID, []byte)     {}
+func (nopHandler) hubSignal(wire.ID, []byte)    {}
+func (nopHandler) hubEndpoints(wire.ID, []byte) {}
+func (h nopHandler) hubConnected()              { h.connected <- struct{}{} }
+
+// fakeHub hands out pipe ends and reports what each session wrote.
+type fakeHub struct {
+	t      *testing.T
+	frames chan wire.Frame
+	conns  chan net.Conn
+	pong   bool
+}
+
+func (f *fakeHub) dial(ctx context.Context) (net.Conn, error) {
+	client, server := net.Pipe()
+	f.conns <- server
+	go func() {
+		reader := bufio.NewReader(server)
+		for {
+			frame, err := wire.ReadFrame(reader)
+			if err != nil {
+				return
+			}
+			if frame.Type == wire.FrameHello {
+				continue
+			}
+			if frame.Type == wire.FramePing {
+				if f.pong {
+					server.Write(wire.AppendFrame(nil, wire.FramePong, frame.Body))
+				}
+				continue
+			}
+			f.frames <- frame
+		}
+	}()
+	return client, nil
+}
+
+func startLink(t *testing.T, pong bool) (*hubLink, *fakeHub, nopHandler) {
+	f := &fakeHub{t: t, frames: make(chan wire.Frame, 64), conns: make(chan net.Conn, 8), pong: pong}
+	handler := nopHandler{connected: make(chan struct{}, 8)}
+	h := newHubLink(&Node{logger: testLogger()}, handler, f.dial)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		h.run(ctx)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return h, f, handler
+}
+
+func receive[T any](t *testing.T, ch <-chan T, within time.Duration) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(within):
+		t.Fatalf("nothing within %v", within)
+		var zero T
+		return zero
+	}
+}
+
+func relayTo(b byte) []byte {
+	return binary.BigEndian.AppendUint32(nil, uint32(b))
+}
+
+func TestHubResetRedialsAtOnce(t *testing.T) {
+	h, f, handler := startLink(t, true)
+	first := receive(t, f.conns, time.Second)
+	receive(t, handler.connected, time.Second)
+
+	first.Close()
+	receive(t, f.conns, 2*time.Second)
+	receive(t, handler.connected, time.Second)
+
+	// a second failure inside the stable window backs off; reset cuts the wait short
+	started := time.Now()
+	h.reset()
+	receive(t, f.conns, time.Second)
+	require.Less(t, time.Since(started), 200*time.Millisecond)
+}
+
+func TestHubKeepsFreshFramesAcrossReconnect(t *testing.T) {
+	h, f, handler := startLink(t, true)
+	conn := receive(t, f.conns, time.Second)
+	receive(t, handler.connected, time.Second)
+	conn.Close()
+	for h.up.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	var peer wire.ID
+	h.outbox <- queued{wire.AppendFrame(nil, wire.FrameRelay, peer[:], relayTo(1)), time.Now().Add(-2 * hubFrameMaxAge)}
+	require.True(t, h.sendRelay(peer, relayTo(2)))
+	h.reset()
+	frame := receive(t, f.frames, 2*time.Second)
+	_, payload, err := wire.SplitAddressed(frame.Body)
+	require.NoError(t, err)
+	require.Equal(t, relayTo(2), payload, "stale frame should have been dropped, fresh one kept")
+}
+
+func TestHubSilentPathReconnects(t *testing.T) {
+	h, f, handler := startLink(t, false)
+	receive(t, f.conns, time.Second)
+	receive(t, handler.connected, time.Second)
+	started := time.Now()
+	var peer wire.ID
+	h.sendRelay(peer, relayTo(1))
+	receive(t, f.conns, 5*time.Second)
+	// young session, so the redial waits one backoff step
+	elapsed := time.Since(started)
+	require.Greater(t, elapsed, 2*hubSilenceMin+hubBackoffMin-time.Second/2)
+	require.Less(t, elapsed, 2*hubSilenceMin+hubBackoffMin+time.Second/2)
+}

@@ -4,16 +4,10 @@ import (
 	"slices"
 	"time"
 
-	"github.com/sagernet/sing-box/transport/lattice/punch"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 )
 
 const reportDelay = 200 * time.Millisecond
-
-type endpointReport struct {
-	candidates []punch.Candidate
-	profile    punch.Profile
-}
 
 // reportSoonLocked coalesces local endpoint changes into one hub update.
 func (pu *puncher) reportSoonLocked() {
@@ -32,21 +26,21 @@ func (pu *puncher) report(force bool) {
 		pu.access.Unlock()
 		return
 	}
-	current := endpointReport{candidates: pu.agent.Candidates(), profile: pu.agent.Profile()}
+	current := wire.Endpoints{Candidates: pu.agent.Candidates(), Profile: pu.agent.Profile(), Epoch: pu.epoch}
 	last := pu.reported
-	if !force && slices.Equal(current.candidates, last.candidates) && current.profile == last.profile {
+	if !force && slices.Equal(current.Candidates, last.Candidates) && current.Profile == last.Profile && current.Epoch == last.Epoch {
 		pu.access.Unlock()
 		return
 	}
 	pu.reported = current
 	pu.access.Unlock()
-	if body, err := wire.EncodeEndpoints(current.candidates, current.profile, time.Now()); err == nil {
+	if body, err := wire.EncodeEndpoints(current, time.Now()); err == nil {
 		pu.node.hub.sendEndpoints(body)
 	}
 }
 
 func (pu *puncher) endpoints(from wire.ID, body []byte) {
-	candidates, profile, err := wire.DecodeEndpoints(body, time.Now())
+	e, err := wire.DecodeEndpoints(body, time.Now())
 	if err != nil {
 		pu.node.logger.Debug("bad endpoints from ", from, ": ", err)
 		return
@@ -54,7 +48,7 @@ func (pu *puncher) endpoints(from wire.ID, body []byte) {
 	pu.access.Lock()
 	defer pu.access.Unlock()
 	if p := pu.byShort[from.Short()]; !pu.closed && p != nil && p.id == from {
-		pu.setRemoteLocked(from.Short(), candidates, profile)
+		pu.setRemoteLocked(from.Short(), e)
 		pu.scheduleLocked()
 	}
 }

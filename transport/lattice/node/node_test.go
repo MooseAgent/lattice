@@ -227,6 +227,32 @@ func TestRelayThenDirect(t *testing.T) {
 	}
 }
 
+func TestPeerRebindEndsDirectAtOnce(t *testing.T) {
+	m := newMesh(t, map[string]hub.Client{
+		"laptop": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
+		"server": {Address: host("100.100.0.2/32"), Tags: []string{"machine"}},
+	}, []hub.Rule{{From: []string{"human"}, To: []string{"machine"}}})
+	server, serverRx := m.join("server", true, "")
+	waitFor(t, "server in mesh", server.Ready)
+	laptop, _ := m.join("laptop", true, "")
+	waitFor(t, "direct tunnel on both sides", func() bool {
+		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
+		p, q := laptop.peerByID(m.ids["server"]), server.peerByID(m.ids["laptop"])
+		return p != nil && q != nil && p.direct.Load() != nil && q.direct.Load() != nil
+	})
+
+	laptop.Rebind()
+	started := time.Now()
+	waitFor(t, "server to drop its direct tunnel", func() bool {
+		return server.peerByID(m.ids["laptop"]).direct.Load() == nil
+	})
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("server kept a dead direct path for %v", elapsed)
+	}
+	laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "after rebind")})
+	serverRx.skipUntil(t, "after rebind")
+}
+
 func TestExitNodeAndSpoofing(t *testing.T) {
 	m := newMesh(t, map[string]hub.Client{
 		"phone": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
@@ -376,7 +402,7 @@ func TestPingFromCachedEndpoints(t *testing.T) {
 	waitFor(t, "exit endpoints", func() bool {
 		exit.punch.access.Lock()
 		defer exit.punch.access.Unlock()
-		return exit.punch.reported.profile.Easy()
+		return exit.punch.reported.Profile.Easy()
 	})
 	exitAddr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), exit.punch.mainPort)
 
