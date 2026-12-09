@@ -312,6 +312,61 @@ func (a *Agent) NoteActivity(peerID uint32, now time.Time) {
 	}
 }
 
+// Heard records authenticated traffic from the peer on its current path,
+// which proves the path as well as a pong does.
+func (a *Agent) Heard(peerID uint32, socket SocketID, addr netip.AddrPort, now time.Time) {
+	p, ok := a.peers[peerID]
+	if !ok {
+		return
+	}
+	if s, ok := p.state.(*direct); ok && s.path.socket == socket && s.path.addr == addr {
+		s.trustUntil = now.Add(a.config.TrustDuration)
+	}
+}
+
+// Adopt takes a path that an authenticated tunnel already runs on, for example
+// after the peer moved and dialed us from its new address.
+func (a *Agent) Adopt(peerID uint32, socket SocketID, addr netip.AddrPort, rtt time.Duration, now time.Time) {
+	p, ok := a.peers[peerID]
+	if !ok {
+		return
+	}
+	q := pathQuality{socket: socket, addr: addr, rtt: rtt}
+	switch s := p.state.(type) {
+	case *direct:
+		if s.path.socket != socket || s.path.addr != addr {
+			if s.path.socket != MainSocket && s.path.socket != socket {
+				a.out.CloseSocket(s.path.socket)
+			}
+			s.path, s.stage = q, StageBasic
+		}
+		s.trustUntil = now.Add(a.config.TrustDuration)
+	case *punching:
+		a.stopSpray(p, s, socket)
+		a.becomeDirect(p, q, StageBasic, now)
+	case *idle:
+		a.becomeDirect(p, q, StageBasic, now)
+	}
+	a.report(p)
+}
+
+// Distrust shortens trust in the current path after a hint that it may be dead,
+// and probes it at once. Fresh proof restores full trust.
+func (a *Agent) Distrust(peerID uint32, now time.Time) {
+	p, ok := a.peers[peerID]
+	if !ok {
+		return
+	}
+	s, ok := p.state.(*direct)
+	if !ok {
+		return
+	}
+	if until := now.Add(max(a.config.DistrustMin, 4*s.path.rtt)); until.Before(s.trustUntil) {
+		s.trustUntil = until
+	}
+	a.queue.push(queued{peer: p.id, socket: s.path.socket, to: s.path.addr, stage: s.stage}, true)
+}
+
 func (a *Agent) Path(peerID uint32) (Path, Stage) {
 	p, ok := a.peers[peerID]
 	if !ok {

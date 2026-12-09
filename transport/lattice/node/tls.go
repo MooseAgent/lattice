@@ -24,22 +24,9 @@ func nodeCertificate(key ed25519.PrivateKey) (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
 }
 
-func peerKey(rawCerts [][]byte) (ed25519.PublicKey, error) {
-	if len(rawCerts) != 1 {
-		return nil, errors.New("lattice: want exactly one peer certificate")
-	}
-	cert, err := x509.ParseCertificate(rawCerts[0])
-	if err != nil {
-		return nil, err
-	}
-	key, ok := cert.PublicKey.(ed25519.PublicKey)
-	if !ok {
-		return nil, errors.New("lattice: peer key is not Ed25519")
-	}
-	return key, nil
-}
-
-// identity is the pinned Ed25519 key from the netmap; the TLS handshake proves possession.
+// identity is the pinned Ed25519 key from the netmap; the TLS handshake proves
+// possession. VerifyConnection also runs on resumed sessions, so a peer that
+// left the netmap cannot resume.
 func baseTLS(cert tls.Certificate, verify func(ed25519.PublicKey) error) *tls.Config {
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS13,
@@ -48,10 +35,13 @@ func baseTLS(cert tls.Certificate, verify func(ed25519.PublicKey) error) *tls.Co
 		ServerName:         "lattice",
 		InsecureSkipVerify: true,
 		ClientAuth:         tls.RequireAnyClientCert,
-		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			key, err := peerKey(rawCerts)
-			if err != nil {
-				return err
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) != 1 {
+				return errors.New("lattice: want exactly one peer certificate")
+			}
+			key, ok := state.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+			if !ok {
+				return errors.New("lattice: peer key is not Ed25519")
 			}
 			return verify(key)
 		},

@@ -21,6 +21,7 @@ type Config struct {
 	RetryAfter     time.Duration
 
 	TrustDuration time.Duration
+	DistrustMin   time.Duration
 	Heartbeat     time.Duration
 	Upgrade       time.Duration
 	GoodEnough    time.Duration
@@ -61,6 +62,7 @@ func DefaultConfig() Config {
 		MaxAttempts:       3,
 		RetryAfter:        5 * time.Second,
 		TrustDuration:     6500 * time.Millisecond,
+		DistrustMin:       500 * time.Millisecond,
 		Heartbeat:         3 * time.Second,
 		Upgrade:           time.Minute,
 		GoodEnough:        5 * time.Millisecond,
@@ -85,7 +87,7 @@ func DefaultConfig() Config {
 func (c Config) Validate() error {
 	positive := []time.Duration{
 		c.BurstInterval, c.PaceInterval, c.GlobalSpacing, c.AttemptTimeout, c.RetryAfter,
-		c.TrustDuration, c.Heartbeat, c.Upgrade, c.Idle, c.PingTimeout, c.BirthdayInterval, c.ObservationTTL,
+		c.TrustDuration, c.DistrustMin, c.Heartbeat, c.Upgrade, c.Idle, c.PingTimeout, c.BirthdayInterval, c.ObservationTTL,
 	}
 	for _, d := range positive {
 		if d <= 0 {

@@ -227,7 +227,8 @@ func TestRelayThenDirect(t *testing.T) {
 	}
 }
 
-func TestPeerRebindEndsDirectAtOnce(t *testing.T) {
+// the mover dials from its new socket with 0-RTT; the peer follows without the hub's help.
+func TestRebindRedialsWithEarlyData(t *testing.T) {
 	m := newMesh(t, map[string]hub.Client{
 		"laptop": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
 		"server": {Address: host("100.100.0.2/32"), Tags: []string{"machine"}},
@@ -235,22 +236,34 @@ func TestPeerRebindEndsDirectAtOnce(t *testing.T) {
 	server, serverRx := m.join("server", true, "")
 	waitFor(t, "server in mesh", server.Ready)
 	laptop, _ := m.join("laptop", true, "")
+	var before *tunnel
 	waitFor(t, "direct tunnel on both sides", func() bool {
 		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
-		p, q := laptop.peerByID(m.ids["server"]), server.peerByID(m.ids["laptop"])
-		return p != nil && q != nil && p.direct.Load() != nil && q.direct.Load() != nil
+		p := laptop.peerByID(m.ids["server"])
+		before = server.peerByID(m.ids["laptop"]).direct.Load()
+		return p != nil && p.direct.Load() != nil && before != nil
+	})
+
+	waitFor(t, "laptop to hold a session ticket", func() bool {
+		_, ok := laptop.peerByID(m.ids["server"]).sessions.Get("lattice")
+		return ok
 	})
 
 	laptop.Rebind()
-	started := time.Now()
-	waitFor(t, "server to drop its direct tunnel", func() bool {
-		return server.peerByID(m.ids["laptop"]).direct.Load() == nil
-	})
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("server kept a dead direct path for %v", elapsed)
-	}
 	laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "after rebind")})
 	serverRx.skipUntil(t, "after rebind")
+	started := time.Now()
+	var after *tunnel
+	waitFor(t, "server to follow the laptop's new socket", func() bool {
+		after = server.peerByID(m.ids["laptop"]).direct.Load()
+		return after != nil && after != before && after.addr != before.addr
+	})
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("server took %v to follow", elapsed)
+	}
+	if !after.conn.ConnectionState().Used0RTT {
+		t.Fatal("redial did not use 0-RTT")
+	}
 }
 
 func TestExitNodeAndSpoofing(t *testing.T) {
