@@ -47,6 +47,7 @@ const (
 	stunAddr1 = "198.51.100.20"
 	stunAddr2 = "198.51.100.21"
 	echoPort  = "7000"
+	sinkPort  = "7001"
 	socksAddr = "127.0.0.1:1080"
 	meshA     = "100.100.0.1"
 	meshB     = "100.100.0.2"
@@ -96,6 +97,7 @@ type world struct {
 	stats  atomic.Pointer[coreStats]
 	sent   atomic.Uint64
 	recv   atomic.Uint64
+	sunk   atomic.Uint64
 
 	replyAccess sync.Mutex
 	replies     []time.Time
@@ -210,6 +212,8 @@ func newWorld(t *testing.T, aNets []network, bNet network) *world {
 	for _, ns := range []string{"core", "hub", "stun", "a", "b"} {
 		w.addNS(ns)
 	}
+	// loss-based like the mesh's own TCP stack, so bare and mesh throughput compare
+	w.sh("ip", "netns", "exec", w.ns("a"), "sysctl", "-q", "net.ipv4.tcp_congestion_control=reno")
 	links := []linkConfig{
 		{Name: "hub", NS: w.ns("hub"), Addrs: []string{hubAddr}},
 		{Name: "stun", NS: w.ns("stun"), Addrs: []string{stunAddr1, stunAddr2}},
@@ -284,6 +288,12 @@ func newWorld(t *testing.T, aNets []network, bNet network) *world {
 	}
 	w.helper("stun", "stun", []string{"STUN_ADDRS=" + stunAddr1 + ":3478," + stunAddr2 + ":3478"}, nil, nil)
 	w.helper("b", "echo", []string{"ECHO_ADDR=127.0.0.1:" + echoPort}, nil, nil)
+	w.helper("b", "sink", []string{"SINK_ADDR=0.0.0.0:" + sinkPort}, nil, lines(func(line string) {
+		var total uint64
+		if _, err := fmt.Sscanf(line, "sunk %d", &total); err == nil {
+			w.sunk.Store(total)
+		}
+	}))
 
 	var master wire.Key
 	master[0] = 1

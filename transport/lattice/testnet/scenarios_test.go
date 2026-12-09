@@ -3,6 +3,7 @@
 package testnet
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -371,6 +372,61 @@ func TestLinkConditions(t *testing.T) {
 			w.requireConnected(20 * time.Second)
 			t.Logf("direct after %v", w.requireDirect(c.within, ""))
 			w.requireDelivery(c.expected)
+		})
+	}
+}
+
+// throughput runs one TCP stream from a to b's sink, through the mesh or
+// straight across the emulated internet, and returns Mbit/s after a warm-up.
+func (w *world) throughput(target string, mesh bool, d time.Duration) float64 {
+	w.t.Helper()
+	const warmup = 3 * time.Second
+	env := []string{"BULK_TARGET=" + target, fmt.Sprintf("BULK_SECONDS=%d", int((warmup+d).Seconds())+1)}
+	if mesh {
+		env = append(env, "BULK_SOCKS="+socksAddr)
+	}
+	bulk := w.helper("a", "bulk", env, nil, nil)
+	time.Sleep(warmup)
+	before := w.sunk.Load()
+	time.Sleep(d)
+	mbit := float64(w.sunk.Load()-before) * 8 / d.Seconds() / 1e6
+	bulk.Wait()
+	return mbit
+}
+
+// A tunnel should cost little against the bare path. QUIC datagrams bring a
+// second congestion controller under the inner TCP, which this keeps in view.
+func TestThroughput(t *testing.T) {
+	cases := []struct {
+		name  string
+		nat   natKind
+		link  shape
+		floor float64
+	}{
+		{name: "unshaped", nat: natNone, link: shape{}},
+		{name: "50 Mbit 20 ms", nat: natNone, link: shape{DelayMs: 10, RateKbps: 50000, QueueMs: 100}, floor: 0.7},
+		{name: "50 Mbit 20 ms 1% loss", nat: natNone, link: shape{DelayMs: 10, RateKbps: 50000, QueueMs: 100, Loss: 0.005}, floor: 0.5},
+		{name: "relayed 50 Mbit 20 ms", nat: natSymmetric, link: shape{DelayMs: 10, RateKbps: 50000, QueueMs: 100}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.link.RateKbps == 0 && virtualTime() {
+				t.Skip("an unshaped stream never idles, so virtual time would not advance")
+			}
+			w := newWorld(t, []network{shaped(behind(aWifi, c.nat), c.link, c.link)}, shaped(behind(bHome, c.nat), c.link, c.link))
+			w.requireConnected(10 * time.Second)
+			if c.nat != natNone {
+				w.requireRelayedFor(3 * time.Second)
+				t.Logf("mesh %.1f Mbit/s", w.throughput(meshB+":"+sinkPort, true, 8*time.Second))
+				return
+			}
+			w.requireDirect(30*time.Second, "")
+			bare := w.throughput(bHome.wan+":"+sinkPort, false, 8*time.Second)
+			mesh := w.throughput(meshB+":"+sinkPort, true, 8*time.Second)
+			t.Logf("bare %.1f Mbit/s, mesh %.1f Mbit/s, ratio %.2f", bare, mesh, mesh/bare)
+			if mesh < c.floor*bare {
+				t.Errorf("mesh throughput is %.2f of the bare path, want at least %.2f", mesh/bare, c.floor)
+			}
 		})
 	}
 }
