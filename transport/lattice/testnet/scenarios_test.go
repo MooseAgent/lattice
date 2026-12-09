@@ -257,6 +257,36 @@ func TestNetworkSwitch(t *testing.T) {
 	w.requireDelivery(1)
 }
 
+// b accepts packets from any source, so a can reach it from the new network
+// with no rendezvous: the tunnel returns by a 0-RTT redial, even with the hub down.
+func TestNetworkSwitchReachablePeer(t *testing.T) {
+	for _, hubDown := range []bool{false, true} {
+		name := "hub up"
+		if hubDown {
+			name = "hub down"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t,
+				[]network{shaped(behind(aWifi, natCone), wifiLink, wifiLink), shaped(behind(aCell, natCone), cellLink, cellLink)},
+				shaped(behind(bHome, natNone), homeLink, homeLink))
+			w.requireConnected(10 * time.Second)
+			w.requireDirect(30*time.Second, "a-wifi")
+			if hubDown {
+				w.setLink("hub", shape{Blackhole: true}, shape{Blackhole: true})
+				time.Sleep(5 * time.Second)
+				w.requireDelivery(1)
+			}
+			t0 := time.Now()
+			w.switchNetwork("a-wifi", "a-cell")
+			if gap, _ := w.outage(t0, 10*time.Second); gap > 1500*time.Millisecond {
+				t.Errorf("switch interrupted traffic for %v, want at most 1.5 s", gap)
+			}
+			w.requireDirect(30*time.Second, "a-cell")
+			w.requireDelivery(1)
+		})
+	}
+}
+
 // a carrier NAT loses its state with no interface event: the hub connection
 // dies silently while the network still works.
 func TestNATStateLoss(t *testing.T) {
