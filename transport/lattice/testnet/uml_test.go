@@ -172,3 +172,9 @@ func copyLogs(from, to string) {
 		}
 	}
 }
+
+// virtualTime reports whether this process runs inside the UML guest.
+func virtualTime() bool {
+	b, _ := os.ReadFile("/proc/cpuinfo")
+	return strings.Contains(string(b), "User Mode Linux")
+}

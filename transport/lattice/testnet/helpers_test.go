@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,7 +24,7 @@ import (
 const helperEnv = "LATTICE_TESTNET_HELPER"
 
 func TestMain(m *testing.M) {
-	helpers := map[string]func() error{"core": runCore, "stun": runSTUN, "echo": runEcho, "probe": runProbe}
+	helpers := map[string]func() error{"core": runCore, "stun": runSTUN, "echo": runEcho, "probe": runProbe, "sink": runSink, "bulk": runBulk}
 	if os.Getpid() == 1 {
 		guestInit(m)
 		return
@@ -75,6 +76,62 @@ func runEcho() error {
 			return err
 		}
 		conn.WriteTo(buffer[:n], from)
+	}
+}
+
+// runSink discards TCP streams and prints "sunk <total bytes>" lines.
+func runSink() error {
+	listener, err := net.Listen("tcp4", os.Getenv("SINK_ADDR"))
+	if err != nil {
+		return err
+	}
+	var total atomic.Uint64
+	go func() {
+		for range time.Tick(100 * time.Millisecond) {
+			fmt.Printf("sunk %d\n", total.Load())
+		}
+	}()
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return err
+		}
+		go func() {
+			defer conn.Close()
+			buffer := make([]byte, 256<<10)
+			for {
+				n, err := conn.Read(buffer)
+				total.Add(uint64(n))
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+}
+
+// runBulk writes one TCP stream as fast as it goes, directly or through SOCKS.
+func runBulk() error {
+	target := M.ParseSocksaddr(os.Getenv("BULK_TARGET"))
+	seconds, err := strconv.Atoi(os.Getenv("BULK_SECONDS"))
+	if err != nil {
+		return err
+	}
+	var dialer N.Dialer = N.SystemDialer
+	if proxy := os.Getenv("BULK_SOCKS"); proxy != "" {
+		dialer = socks.NewClient(N.SystemDialer, M.ParseSocksaddr(proxy), socks.Version5, "", "")
+	}
+	conn, err := dialer.DialContext(context.Background(), N.NetworkTCP, target)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(time.Duration(seconds) * time.Second))
+	chunk := make([]byte, 64<<10)
+	for {
+		if _, err = conn.Write(chunk); err != nil {
+			return nil
+		}
 	}
 }
 
