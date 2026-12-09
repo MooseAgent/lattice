@@ -55,7 +55,7 @@ func NewServer(ctx context.Context, logger log.ContextLogger, tag string, option
 		}
 	}
 	if options.Transport != nil {
-		s.transport, err = v2ray.NewServerTransport(ctx, logger, *options.Transport, s.tlsConfig, (*transportHandler)(s))
+		s.transport, err = v2ray.NewServerTransport(ctx, logger, hubTransport(*options.Transport), s.tlsConfig, (*transportHandler)(s))
 		if err != nil {
 			return nil, E.Cause(err, "create server transport: ", options.Transport.Type)
 		}
