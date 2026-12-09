@@ -133,7 +133,7 @@ func (pu *puncher) rebuild() error {
 	clear(pu.stunPending)
 	pu.reported = wire.Endpoints{}
 	for _, p := range pu.byShort {
-		p.pathChanged(punch.Path{})
+		p.redial()
 	}
 	pu.scheduleLocked()
 	return nil
@@ -147,10 +147,10 @@ func (pu *puncher) setRemoteLocked(short uint32, e wire.Endpoints) {
 	case e.Epoch < last.Epoch:
 		return
 	case e.Epoch > last.Epoch && last.Epoch != 0:
-		// peer replaced its sockets: whatever path we hold to it is dead
-		pu.agent.RemovePeer(short)
+		// peer replaced its sockets: the path is likely dead, unless it already redialed us
+		pu.agent.Distrust(short, time.Now())
 		if p := pu.byShort[short]; p != nil {
-			p.pathChanged(punch.Path{})
+			p.doubt()
 		}
 	}
 	pu.remotes[short] = e
@@ -184,7 +184,7 @@ func (pu *puncher) openSocketLocked(port uint16) (*socket, error) {
 		Conn:              conn,
 		PacketInterceptor: func(b []byte, addr net.Addr, _ quic.PacketInfo) bool { return pu.intercept(s, b, addr) },
 	}
-	listener, err := s.transport.Listen(n.serverTLS(), quicConfig())
+	listener, err := s.transport.ListenEarly(n.serverTLS, quicConfig())
 	if err != nil {
 		conn.Close()
 		return nil, err
@@ -278,14 +278,15 @@ func (pu *puncher) refreshLoop() {
 
 func (pu *puncher) updateCandidates() {
 	self := pu.node.self.Load()
+	addrs := pu.localAddrs()
+	pu.access.Lock()
+	defer pu.access.Unlock()
 	var candidates []punch.Candidate
-	for _, addr := range pu.localAddrs() {
+	for _, addr := range addrs {
 		if !containsAddr(self.Address, addr) {
 			candidates = append(candidates, punch.Candidate{Addr: netip.AddrPortFrom(addr, pu.mainPort), Kind: punch.KindLocal})
 		}
 	}
-	pu.access.Lock()
-	defer pu.access.Unlock()
 	if !pu.closed {
 		pu.agent.SetLocalCandidates(candidates)
 		pu.reportSoonLocked()
@@ -363,6 +364,24 @@ func (pu *puncher) connect(p *peer, now time.Time) {
 	short := p.id.Short()
 	pu.agent.SetRelayRTT(short, 2*pu.node.hub.RTT())
 	pu.agent.Connect(short, now)
+	pu.scheduleLocked()
+}
+
+func (pu *puncher) heard(p *peer, t *tunnel, now time.Time) {
+	pu.access.Lock()
+	defer pu.access.Unlock()
+	if !pu.closed && pu.byShort[p.id.Short()] == p {
+		pu.agent.Heard(p.id.Short(), t.socket, t.addr, now)
+	}
+}
+
+func (pu *puncher) adopt(p *peer, t *tunnel) {
+	pu.access.Lock()
+	defer pu.access.Unlock()
+	if pu.closed || pu.byShort[p.id.Short()] != p || pu.sockets[t.socket] == nil {
+		return
+	}
+	pu.agent.Adopt(p.id.Short(), t.socket, t.addr, t.conn.ConnectionStats().SmoothedRTT, time.Now())
 	pu.scheduleLocked()
 }
 

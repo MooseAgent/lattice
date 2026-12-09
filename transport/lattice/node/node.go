@@ -47,17 +47,19 @@ const (
 )
 
 type Node struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	logger  logger.ContextLogger
-	id      wire.ID
-	key     wire.Key
-	cert    tls.Certificate
-	handler Handler
-	exit    string
-	flows   *flowTable
-	hub     *hubLink
-	byID    atomic.Pointer[map[wire.ID]*peer]
+	ctx    context.Context
+	cancel context.CancelFunc
+	logger logger.ContextLogger
+	id     wire.ID
+	key    wire.Key
+	cert   tls.Certificate
+	// one config for every listener: session tickets stay valid across socket rebuilds
+	serverTLS *tls.Config
+	handler   Handler
+	exit      string
+	flows     *flowTable
+	hub       *hubLink
+	byID      atomic.Pointer[map[wire.ID]*peer]
 
 	self   atomic.Pointer[wire.Node]
 	routes atomic.Pointer[routeTable]
@@ -98,6 +100,12 @@ func New(options Options) (*Node, error) {
 		flows:   newFlowTable(),
 		peers:   make(map[wire.ID]*peer),
 	}
+	n.serverTLS = baseTLS(cert, func(key ed25519.PublicKey) error {
+		if n.peerByKey(key) == nil {
+			return errors.New("lattice: unknown peer key")
+		}
+		return nil
+	})
 	n.self.Store(&wire.Node{ID: options.ID, Address: options.Address})
 	if exit, err := wire.ParseID(options.ExitNode); err == nil && exit != options.ID && len(options.Address) > 0 {
 		n.fastStart = true
@@ -128,6 +136,9 @@ func (n *Node) Start() error {
 	}
 	n.goroutine(func() { n.hub.run(n.ctx) })
 	n.goroutine(n.sweepLoop)
+	if n.punch != nil {
+		n.goroutine(n.watchLoop)
+	}
 	return nil
 }
 
@@ -166,6 +177,21 @@ func (n *Node) Ready() bool { return n.mapped.Load() }
 
 func (n *Node) Routes(addr netip.Addr) bool {
 	return n.routes.Load().lookup(addr) != nil
+}
+
+func (n *Node) watchLoop() {
+	ticker := time.NewTicker(watchInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case now := <-ticker.C:
+			for _, p := range *n.byID.Load() {
+				p.watch(now)
+			}
+		case <-n.ctx.Done():
+			return
+		}
+	}
 }
 
 func (n *Node) sweepLoop() {
