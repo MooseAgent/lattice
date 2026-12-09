@@ -158,7 +158,7 @@ func newHubDialer(ctx context.Context, logger log.ContextLogger, options option.
 		return nil, err
 	}
 	if options.Transport != nil {
-		transport, err := v2ray.NewClientTransport(ctx, outboundDialer, server, *options.Transport, tlsConfig)
+		transport, err := v2ray.NewClientTransport(ctx, outboundDialer, server, hubTransport(*options.Transport), tlsConfig)
 		if err != nil {
 			return nil, E.Cause(err, "create client transport: ", options.Transport.Type)
 		}
