@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +20,7 @@ const (
 	hubPingInterval  = 10 * time.Second
 	hubReadTimeout   = 4 * hubPingInterval
 	hubWriteTimeout  = 10 * time.Second
+	hubDialTimeout   = 4 * time.Second
 	hubBackoffMin    = time.Second
 	hubBackoffMax    = 30 * time.Second
 	hubStableSession = 5 * time.Second
@@ -40,6 +43,33 @@ type queued struct {
 	frame []byte
 	at    time.Time
 }
+
+// abort closes the socket first and the layers above it after. A WebSocket
+// conn refuses deadlines and writes a close frame before closing, which would
+// wait behind a stalled write on a dead path.
+func abort(conn net.Conn) {
+	var layers []io.Closer
+	for layer := any(conn); layer != nil; {
+		if closer, ok := layer.(io.Closer); ok {
+			layers = append(layers, closer)
+		}
+		upstream, ok := layer.(interface{ Upstream() any })
+		if !ok {
+			break
+		}
+		layer = upstream.Upstream()
+	}
+	layers[len(layers)-1].Close()
+	go func() {
+		for _, layer := range slices.Backward(layers[:len(layers)-1]) {
+			layer.Close()
+		}
+	}()
+}
+
+type dialError struct{ error }
+
+func (e dialError) Error() string { return "dial: " + e.error.Error() }
 
 type hubLink struct {
 	node    *Node
@@ -135,6 +165,11 @@ func (h *hubLink) run(ctx context.Context) {
 		if time.Since(started) > hubStableSession {
 			backoff = 0
 		}
+		if _, unreachable := err.(dialError); unreachable {
+			// SYN retransmits back off on their own; a fresh dial every second or
+			// two finds a returned network sooner than a long wait would
+			backoff = min(backoff, hubBackoffMin)
+		}
 		if rejected, ok := err.(rejectError); ok {
 			h.node.logger.Error("hub rejected this client: ", string(rejected))
 			backoff = hubBackoffMax
@@ -165,12 +200,14 @@ func (h *hubLink) session(ctx context.Context) error {
 	defer cancel()
 	h.cancel.Store(&cancel)
 	defer h.cancel.Store(nil)
-	conn, err := h.dial(sessionCtx)
+	dialCtx, dialDone := context.WithTimeout(sessionCtx, hubDialTimeout)
+	conn, err := h.dial(dialCtx)
+	dialDone()
 	if err != nil {
-		return E.Cause(err, "dial")
+		return dialError{err}
 	}
-	defer conn.Close()
-	context.AfterFunc(sessionCtx, func() { conn.Close() })
+	defer abort(conn)
+	context.AfterFunc(sessionCtx, func() { abort(conn) })
 	conn.SetWriteDeadline(time.Now().Add(hubWriteTimeout))
 	if _, err = conn.Write(wire.AppendFrame(nil, wire.FrameHello, wire.SealHello(h.node.id, h.node.key))); err != nil {
 		return E.Cause(err, "hello")
@@ -231,7 +268,7 @@ func (h *hubLink) writeLoop(ctx context.Context, conn net.Conn, probe <-chan str
 	write := func(frame []byte) bool {
 		conn.SetWriteDeadline(time.Now().Add(hubWriteTimeout))
 		if _, err := conn.Write(frame); err != nil {
-			conn.Close()
+			abort(conn)
 			return false
 		}
 		h.owed.CompareAndSwap(0, time.Now().UnixNano())
@@ -294,7 +331,7 @@ func (h *hubLink) watchdog(ctx context.Context, conn net.Conn, probe chan<- stru
 		budget := h.silenceBudget()
 		if silent > 2*budget {
 			h.node.logger.Warn("hub silent for ", silent.Round(time.Millisecond), ", reconnecting")
-			conn.Close()
+			abort(conn)
 			return
 		}
 		if silent > budget && probed != owed {

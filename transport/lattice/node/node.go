@@ -323,7 +323,7 @@ func (n *Node) hubRelay(from wire.ID, packet []byte) {
 
 func (n *Node) hubEndpoints(from wire.ID, body []byte) {
 	if n.punch != nil {
-		n.punch.endpoints(from, body)
+		n.punch.endpoints(from, body, false)
 	}
 }
 

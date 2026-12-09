@@ -6,7 +6,9 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,6 +49,19 @@ func (h *captureHandler) expect(t *testing.T, payload string) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("no packet %q", payload)
+	}
+}
+
+// has drains what arrived so far and reports whether payload was among it.
+func (h *captureHandler) has(payload string) bool {
+	found := false
+	for {
+		select {
+		case p := <-h.packets:
+			found = found || string(p[28:]) == payload
+		default:
+			return found
+		}
 	}
 }
 
@@ -263,6 +278,70 @@ func TestRebindRedialsWithEarlyData(t *testing.T) {
 	}
 	if !after.conn.ConnectionState().Used0RTT {
 		t.Fatal("redial did not use 0-RTT")
+	}
+}
+
+// with the hub gone, a move still repairs the tunnel and the peer still
+// learns the mover's new endpoints, over the tunnel itself.
+func TestRebindWithoutHub(t *testing.T) {
+	m := newMesh(t, map[string]hub.Client{
+		"laptop": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
+		"server": {Address: host("100.100.0.2/32"), Tags: []string{"machine"}},
+	}, []hub.Rule{{From: []string{"human"}, To: []string{"machine"}}})
+	var hubDown atomic.Bool
+	cut := func(o *Options) {
+		dial := o.DialHub
+		o.DialHub = func(ctx context.Context) (net.Conn, error) {
+			if hubDown.Load() {
+				return nil, net.ErrClosed
+			}
+			return dial(ctx)
+		}
+	}
+	server, serverRx := m.joinWith("server", true, "", nil, cut)
+	waitFor(t, "server in mesh", server.Ready)
+	laptop, _ := m.joinWith("laptop", true, "", nil, cut)
+	waitFor(t, "direct tunnel on both sides", func() bool {
+		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
+		p, q := laptop.peerByID(m.ids["server"]), server.peerByID(m.ids["laptop"])
+		return p != nil && q != nil && p.direct.Load() != nil && q.direct.Load() != nil
+	})
+
+	hubDown.Store(true)
+	server.hub.reset()
+	laptop.Rebind()
+	waitFor(t, "packets to flow again", func() bool {
+		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "after rebind")})
+		return serverRx.has("after rebind")
+	})
+	waitFor(t, "server to learn the laptop's new epoch", func() bool {
+		laptop.punch.access.Lock()
+		epoch := laptop.punch.epoch
+		laptop.punch.access.Unlock()
+		server.punch.access.Lock()
+		defer server.punch.access.Unlock()
+		return server.punch.remotes[m.ids["laptop"].Short()].Epoch == epoch
+	})
+}
+
+func TestOversizedPacketGoesByRelay(t *testing.T) {
+	m := newMesh(t, map[string]hub.Client{
+		"laptop": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
+		"server": {Address: host("100.100.0.2/32"), Tags: []string{"machine"}},
+	}, []hub.Rule{{From: []string{"human"}, To: []string{"machine"}}})
+	server, serverRx := m.join("server", true, "")
+	waitFor(t, "server in mesh", server.Ready)
+	laptop, _ := m.join("laptop", true, "")
+	waitFor(t, "direct tunnel", func() bool {
+		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
+		p := laptop.peerByID(m.ids["server"])
+		return p != nil && p.direct.Load() != nil
+	})
+	big := strings.Repeat("x", 3000)
+	laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), big)})
+	serverRx.skipUntil(t, big)
+	if laptop.peerByID(m.ids["server"]).direct.Load() == nil {
+		t.Fatal("oversized packet closed the tunnel")
 	}
 }
 

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"maps"
 	"slices"
 	"time"
 
@@ -32,14 +33,29 @@ func (pu *puncher) report(force bool) {
 		pu.access.Unlock()
 		return
 	}
-	pu.reported = current
+	body, err := wire.EncodeEndpoints(current, time.Now())
+	if err != nil {
+		pu.access.Unlock()
+		return
+	}
+	pu.reported, pu.reportBody = current, body
+	peers := slices.Collect(maps.Values(pu.byShort))
 	pu.access.Unlock()
-	if body, err := wire.EncodeEndpoints(current, time.Now()); err == nil {
-		pu.node.hub.sendEndpoints(body)
+	pu.node.hub.sendEndpoints(body)
+	for _, p := range peers {
+		p.tell(body)
 	}
 }
 
-func (pu *puncher) endpoints(from wire.ID, body []byte) {
+func (pu *puncher) lastReport() []byte {
+	pu.access.Lock()
+	defer pu.access.Unlock()
+	return pu.reportBody
+}
+
+// inTunnel: the report came over the direct tunnel, which proves that path
+// whatever the epoch says.
+func (pu *puncher) endpoints(from wire.ID, body []byte, inTunnel bool) {
 	e, err := wire.DecodeEndpoints(body, time.Now())
 	if err != nil {
 		pu.node.logger.Debug("bad endpoints from ", from, ": ", err)
@@ -48,7 +64,7 @@ func (pu *puncher) endpoints(from wire.ID, body []byte) {
 	pu.access.Lock()
 	defer pu.access.Unlock()
 	if p := pu.byShort[from.Short()]; !pu.closed && p != nil && p.id == from {
-		pu.setRemoteLocked(from.Short(), e)
+		pu.setRemoteLocked(from.Short(), e, inTunnel)
 		pu.scheduleLocked()
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -24,6 +25,8 @@ const (
 	redialWindow  = 10 * time.Second
 	tunnelIdle    = time.Minute
 	directPacket  = 1400
+
+	controlTimeout = 5 * time.Second
 
 	primeTries = 3
 	primeRetry = time.Second
@@ -72,8 +75,9 @@ type peer struct {
 	// we send, but nothing relies on them until the handshake completes.
 	unproven [2]atomic.Pointer[tunnel]
 	// owed: when we first sent on direct without hearing back since
-	owed    atomic.Int64
-	suspect atomic.Bool
+	owed      atomic.Int64
+	suspect   atomic.Bool
+	oversized atomic.Bool
 
 	lastTouch atomic.Int64
 	lastHeard atomic.Int64
@@ -136,8 +140,13 @@ func (p *peer) sendOn(t *tunnel, packet []byte) bool {
 	if err == nil {
 		return true
 	}
-	if _, tooLarge := errors.AsType[*quic.DatagramTooLargeError](err); tooLarge {
-		return true
+	if tooLarge, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
+		// the relay has no such limit, so the packet still arrives
+		if p.oversized.CompareAndSwap(false, true) {
+			p.node.logger.Warn("packet of ", len(packet), " bytes to ", describe(p.info.Load().Node),
+				" exceeds the direct path's ", tooLarge.MaxDatagramPayloadSize, "; such packets go by relay, consider a lower mtu")
+		}
+		return false
 	}
 	if !errors.Is(err, quic.Err0RTTRejected) {
 		p.drop(t)
@@ -247,6 +256,7 @@ func (p *peer) prove(ctx context.Context, t *tunnel) error {
 		t.close()
 		return net.ErrClosed
 	}
+	t.conn.SetCongestionControl(passthrough{})
 	old := slot.Swap(t)
 	p.access.Unlock()
 	if old != nil {
@@ -289,6 +299,8 @@ func (p *peer) install(t *tunnel, slot *atomic.Pointer[tunnel]) {
 	}
 	p.node.logger.Debug("direct tunnel to ", describe(p.info.Load().Node), " up via ", t.addr)
 	p.node.punch.adopt(p, t)
+	p.node.goroutine(func() { p.controlLoop(t) })
+	p.tell(p.node.punch.lastReport())
 	if t.dialer != p.node.id {
 		p.node.goroutine(func() { p.prime(t) })
 	}
@@ -334,6 +346,42 @@ func (p *peer) prime(t *tunnel) {
 		case <-time.After(primeRetry):
 		case <-n.ctx.Done():
 			return
+		}
+	}
+}
+
+// tell sends our endpoints inside the tunnel, so the peer stays current
+// while the hub is away.
+func (p *peer) tell(endpoints []byte) {
+	t := p.direct.Load()
+	if t == nil || len(endpoints) == 0 {
+		return
+	}
+	p.node.goroutine(func() {
+		ctx, cancel := context.WithTimeout(p.node.ctx, controlTimeout)
+		defer cancel()
+		stream, err := t.conn.OpenUniStreamSync(ctx)
+		if err != nil {
+			return
+		}
+		stream.SetWriteDeadline(time.Now().Add(controlTimeout))
+		stream.Write(endpoints)
+		stream.Close()
+	})
+}
+
+func (p *peer) controlLoop(t *tunnel) {
+	n := p.node
+	for {
+		stream, err := t.conn.AcceptUniStream(n.ctx)
+		if err != nil {
+			return
+		}
+		stream.SetReadDeadline(time.Now().Add(controlTimeout))
+		body, err := io.ReadAll(io.LimitReader(stream, wire.MaxEndpointsSize+1))
+		stream.CancelRead(0)
+		if err == nil && len(body) <= wire.MaxEndpointsSize {
+			n.punch.endpoints(p.id, body, true)
 		}
 	}
 }

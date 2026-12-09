@@ -54,6 +54,7 @@ type puncher struct {
 
 	reportPending bool
 	reported      wire.Endpoints
+	reportBody    []byte
 	closed        bool
 }
 
@@ -131,7 +132,7 @@ func (pu *puncher) rebuild() error {
 	pu.agent = agent
 	pu.epoch = max(uint64(time.Now().UnixNano()), pu.epoch+1)
 	clear(pu.stunPending)
-	pu.reported = wire.Endpoints{}
+	pu.reported, pu.reportBody = wire.Endpoints{}, nil
 	for _, p := range pu.byShort {
 		p.redial()
 	}
@@ -139,14 +140,14 @@ func (pu *puncher) rebuild() error {
 	return nil
 }
 
-func (pu *puncher) setRemoteLocked(short uint32, e wire.Endpoints) {
+func (pu *puncher) setRemoteLocked(short uint32, e wire.Endpoints, pathProven bool) {
 	last := pu.remotes[short]
 	switch {
 	case e.Epoch == 0:
 		e.Epoch = last.Epoch
 	case e.Epoch < last.Epoch:
 		return
-	case e.Epoch > last.Epoch && last.Epoch != 0:
+	case e.Epoch > last.Epoch && last.Epoch != 0 && !pathProven:
 		// peer replaced its sockets: the path is likely dead, unless it already redialed us
 		pu.agent.Distrust(short, time.Now())
 		if p := pu.byShort[short]; p != nil {
@@ -329,7 +330,7 @@ func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 		if err != nil {
 			pu.node.logger.Debug("bad endpoints for ", describe(info.Node), ": ", err)
 		}
-		pu.setRemoteLocked(p.id.Short(), e)
+		pu.setRemoteLocked(p.id.Short(), e, false)
 	}
 	if !pu.closed {
 		for _, p := range removed {
