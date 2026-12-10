@@ -436,38 +436,55 @@ func (w *world) throughput(target string, mesh bool, d time.Duration) float64 {
 	return mbit
 }
 
-// A tunnel should cost little against the bare path. QUIC datagrams bring a
-// second congestion controller under the inner TCP, which this keeps in view.
+// One TCP stream, on links from 50 Mbit/s to as fast as this machine goes.
+// Direct, the tunnel should cost little against the bare path. Relayed, there
+// is no bare path to compare with (the NATs block it), so the floor is a share
+// of the link rate.
 func TestThroughput(t *testing.T) {
+	const (
+		slow = 50_000
+		mid  = 200_000
+		fast = 1_000_000
+	)
 	cases := []struct {
-		name  string
-		nat   natKind
-		link  shape
-		floor float64
+		name    string
+		relayed bool
+		link    shape
+		floor   float64
 	}{
-		{name: "unshaped", nat: natNone, link: shape{}},
-		{name: "50 Mbit 20 ms", nat: natNone, link: shape{DelayMs: 10, RateKbps: 50000, QueueMs: 100}, floor: 0.7},
-		{name: "50 Mbit 20 ms 1% loss", nat: natNone, link: shape{DelayMs: 10, RateKbps: 50000, QueueMs: 100, Loss: 0.005}, floor: 0.5},
-		{name: "relayed 50 Mbit 20 ms", nat: natSymmetric, link: shape{DelayMs: 10, RateKbps: 50000, QueueMs: 100}},
+		{name: "unshaped", link: shape{}},
+		{name: "1 Gbit 8 ms", link: shape{DelayMs: 2, RateKbps: fast, QueueMs: 50}},
+		{name: "200 Mbit 40 ms", link: shape{DelayMs: 10, RateKbps: mid, QueueMs: 100}, floor: 0.7},
+		{name: "50 Mbit 20 ms", link: shape{DelayMs: 5, RateKbps: slow, QueueMs: 100}, floor: 0.7},
+		{name: "50 Mbit 20 ms 1% loss", link: shape{DelayMs: 5, RateKbps: slow, QueueMs: 100, Loss: 0.005}, floor: 0.5},
+		{name: "relayed unshaped", relayed: true, link: shape{}},
+		{name: "relayed 1 Gbit 8 ms", relayed: true, link: shape{DelayMs: 2, RateKbps: fast, QueueMs: 50}},
+		{name: "relayed 200 Mbit 40 ms", relayed: true, link: shape{DelayMs: 10, RateKbps: mid, QueueMs: 100}, floor: 0.6},
+		{name: "relayed 50 Mbit 20 ms", relayed: true, link: shape{DelayMs: 5, RateKbps: slow, QueueMs: 100}, floor: 0.7},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if c.link.RateKbps == 0 && virtualTime() {
-				t.Skip("an unshaped stream never idles, so virtual time would not advance")
+			if (c.link.RateKbps == 0 || c.link.RateKbps >= fast) && virtualTime() {
+				t.Skip("measures this machine, which virtual time takes out of the picture")
 			}
-			w := newWorld(t, []network{shaped(behind(aWifi, c.nat), c.link, c.link)}, shaped(behind(bHome, c.nat), c.link, c.link))
+			nat := natNone
+			if c.relayed {
+				nat = natSymmetric
+			}
+			w := newWorld(t, []network{shaped(behind(aWifi, nat), c.link, c.link)}, shaped(behind(bHome, nat), c.link, c.link))
 			w.requireConnected(10 * time.Second)
-			if c.nat != natNone {
+			var reference float64
+			if c.relayed {
 				w.requireRelayedFor(3 * time.Second)
-				t.Logf("mesh %.1f Mbit/s", w.throughput(meshB+":"+sinkPort, true, 8*time.Second))
-				return
+				reference = float64(c.link.RateKbps) / 1000
+			} else {
+				w.requireDirect(30*time.Second, "")
+				reference = w.throughput(bHome.wan+":"+sinkPort, false, 8*time.Second)
 			}
-			w.requireDirect(30*time.Second, "")
-			bare := w.throughput(bHome.wan+":"+sinkPort, false, 8*time.Second)
 			mesh := w.throughput(meshB+":"+sinkPort, true, 8*time.Second)
-			t.Logf("bare %.1f Mbit/s, mesh %.1f Mbit/s, ratio %.2f", bare, mesh, mesh/bare)
-			if mesh < c.floor*bare {
-				t.Errorf("mesh throughput is %.2f of the bare path, want at least %.2f", mesh/bare, c.floor)
+			t.Logf("mesh %.0f Mbit/s, reference %.0f Mbit/s", mesh, reference)
+			if mesh < c.floor*reference {
+				t.Errorf("mesh throughput is %.2f of the reference, want at least %.2f", mesh/reference, c.floor)
 			}
 		})
 	}
