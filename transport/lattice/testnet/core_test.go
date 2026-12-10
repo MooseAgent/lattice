@@ -308,7 +308,7 @@ func (c *core) writeLoop(l *link) {
 
 func (c *core) statsLoop() {
 	encoder := json.NewEncoder(os.Stdout)
-	for range time.Tick(200 * time.Millisecond) {
+	for range time.Tick(50 * time.Millisecond) {
 		c.access.Lock()
 		stats := coreStats{Bytes: maps.Clone(c.bytes), Drops: maps.Clone(c.drops)}
 		c.access.Unlock()
