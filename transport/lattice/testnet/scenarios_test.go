@@ -248,10 +248,11 @@ func TestConeToCone(t *testing.T) {
 	}
 	w.requireDirect(10*time.Second, "")
 	w.requireDelivery(1)
-	dropsA, dropsB := w.unsolicitedDrops("a-wifi"), w.unsolicitedDrops("b")
-	t.Logf("unsolicited packets dropped: a's NAT %d, b's NAT %d", dropsA, dropsB)
-	if dropsA+dropsB == 0 {
-		t.Fatal("no probe was dropped, so the NAT filters were never exercised")
+	// punching may succeed with no probe dropped, so show the filter is there
+	before := w.unsolicitedDrops("a-wifi")
+	w.sh("ip", "netns", "exec", w.ns("stun"), "bash", "-c", "echo unsolicited > /dev/udp/"+aWifi.wan+"/40000")
+	if w.unsolicitedDrops("a-wifi") == before {
+		t.Fatal("a's NAT let an unsolicited packet in, so nothing here needed a hole punched")
 	}
 }
 
