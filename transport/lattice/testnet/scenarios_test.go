@@ -238,9 +238,15 @@ func TestOpenInternet(t *testing.T) {
 }
 
 func TestConeToCone(t *testing.T) {
+	started := time.Now()
 	w := newWorld(t, []network{behind(aWifi, natCone)}, behind(bHome, natCone))
 	w.requireConnected(10 * time.Second)
-	t.Logf("direct after %v", w.requireDirect(30*time.Second, ""))
+	cold := w.directAfter(started, "", 30*time.Second)
+	t.Logf("direct %v after start", cold.Round(10*time.Millisecond))
+	if cold > 1500*time.Millisecond {
+		t.Errorf("cold start took %v to reach a direct path, want at most 1.5 s", cold)
+	}
+	w.requireDirect(10*time.Second, "")
 	w.requireDelivery(1)
 	dropsA, dropsB := w.unsolicitedDrops("a-wifi"), w.unsolicitedDrops("b")
 	t.Logf("unsolicited packets dropped: a's NAT %d, b's NAT %d", dropsA, dropsB)
