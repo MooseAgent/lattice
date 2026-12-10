@@ -250,9 +250,9 @@ func TestNetworkSwitch(t *testing.T) {
 	w.requireDirect(30*time.Second, "a-wifi")
 	t0 := time.Now()
 	w.switchNetwork("a-wifi", "a-cell")
-	// sing-tun reports the new default interface 1 s after the last netlink event
-	if gap, _ := w.outage(t0, 10*time.Second); gap > 1500*time.Millisecond {
-		t.Errorf("switch interrupted traffic for %v, want at most 1.5 s", gap)
+	// the node sees the route change itself; the bound is about two hub round trips
+	if gap, _ := w.outage(t0, 10*time.Second); gap > 700*time.Millisecond {
+		t.Errorf("switch interrupted traffic for %v, want at most 700 ms", gap)
 	}
 	t.Logf("direct over cellular after %v", w.requireDirect(60*time.Second, "a-cell"))
 	w.requireDelivery(1)
@@ -279,8 +279,8 @@ func TestNetworkSwitchReachablePeer(t *testing.T) {
 			}
 			t0 := time.Now()
 			w.switchNetwork("a-wifi", "a-cell")
-			if gap, _ := w.outage(t0, 10*time.Second); gap > 1500*time.Millisecond {
-				t.Errorf("switch interrupted traffic for %v, want at most 1.5 s", gap)
+			if gap, _ := w.outage(t0, 10*time.Second); gap > 700*time.Millisecond {
+				t.Errorf("switch interrupted traffic for %v, want at most 700 ms", gap)
 			}
 			w.requireDirect(30*time.Second, "a-cell")
 			w.requireDelivery(1)
@@ -298,8 +298,8 @@ func TestNATStateLoss(t *testing.T) {
 	w.requireRelayedFor(5 * time.Second)
 	t0 := time.Now()
 	w.loseNATState("a-wifi")
-	if _, resumed := w.outage(t0, 10*time.Second); resumed > 3*time.Second {
-		t.Errorf("traffic took %v to resume after the NAT lost its state, want at most 3 s", resumed)
+	if _, resumed := w.outage(t0, 10*time.Second); resumed > 1500*time.Millisecond {
+		t.Errorf("traffic took %v to resume after the NAT lost its state, want at most 1.5 s", resumed)
 	}
 	w.requireDelivery(1)
 }
