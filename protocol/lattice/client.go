@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -62,7 +63,8 @@ type ClientEndpoint struct {
 	address  []netip.Prefix
 	addrWait chan struct{}
 	// early: rebind on the first sign of a network change, see followsRoutes
-	early bool
+	early            bool
+	defaultInterface atomic.Int64
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.LatticeClientEndpointOptions) (adapter.Endpoint, error) {
@@ -238,6 +240,7 @@ func (e *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 				return err
 			}
 		}
+		e.defaultInterface.Store(e.interfaceIndex())
 		if monitor := e.network.NetworkMonitor(); e.early && monitor != nil {
 			callback := monitor.RegisterCallback(func() { go e.node.NetworkChanged() })
 			scope.Add(func() error {
@@ -311,11 +314,24 @@ func (e *ClientEndpoint) WritePackets(packets [][]byte) error {
 }
 
 func (e *ClientEndpoint) InterfaceUpdated(ctx context.Context) {
-	if e.early {
-		e.node.RebindUnlessRecent(interfaceSettle)
-	} else {
+	switch {
+	case !e.early:
 		e.node.Rebind()
+	case e.defaultInterface.Swap(e.interfaceIndex()) != e.interfaceIndex():
+		e.node.RebindUnlessRecent(interfaceSettle)
+	default:
+		// same interface: the node's own checks decide
+		go e.node.NetworkChanged()
 	}
+}
+
+func (e *ClientEndpoint) interfaceIndex() int64 {
+	if monitor := e.network.InterfaceMonitor(); monitor != nil {
+		if defaultInterface := monitor.DefaultInterface(); defaultInterface != nil {
+			return int64(defaultInterface.Index)
+		}
+	}
+	return -1
 }
 
 func (e *ClientEndpoint) waitReady(ctx context.Context) error {
