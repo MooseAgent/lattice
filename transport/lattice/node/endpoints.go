@@ -1,6 +1,8 @@
 package node
 
 import (
+	"context"
+	"io"
 	"maps"
 	"slices"
 	"time"
@@ -8,7 +10,10 @@ import (
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 )
 
-const reportDelay = 200 * time.Millisecond
+const (
+	reportDelay    = 200 * time.Millisecond
+	controlTimeout = 5 * time.Second
+)
 
 // reportSoonLocked coalesces local endpoint changes into one hub update.
 func (pu *puncher) reportSoonLocked() {
@@ -19,7 +24,8 @@ func (pu *puncher) reportSoonLocked() {
 	time.AfterFunc(reportDelay, func() { pu.report(false) })
 }
 
-// report sends our candidates and NAT profile to the hub, which caches them for peers.
+// report: candidates, NAT profile and epoch go to the hub, which caches them,
+// and to each peer over its tunnel, which works without the hub.
 func (pu *puncher) report(force bool) {
 	pu.access.Lock()
 	pu.reportPending = false
@@ -53,8 +59,6 @@ func (pu *puncher) lastReport() []byte {
 	return pu.reportBody
 }
 
-// inTunnel: the report came over the direct tunnel, which proves that path
-// whatever the epoch says.
 func (pu *puncher) endpoints(from wire.ID, body []byte, inTunnel bool) {
 	e, err := wire.DecodeEndpoints(body, time.Now())
 	if err != nil {
@@ -66,5 +70,58 @@ func (pu *puncher) endpoints(from wire.ID, body []byte, inTunnel bool) {
 	if p := pu.byShort[from.Short()]; !pu.closed && p != nil && p.id == from {
 		pu.setRemoteLocked(from.Short(), e, inTunnel)
 		pu.scheduleLocked()
+	}
+}
+
+// inTunnel proves the path, whatever the epoch says.
+func (pu *puncher) setRemoteLocked(short uint32, e wire.Endpoints, inTunnel bool) {
+	last := pu.remotes[short]
+	switch {
+	case e.Epoch == 0:
+		e.Epoch = last.Epoch
+	case e.Epoch < last.Epoch:
+		return
+	case e.Epoch > last.Epoch && last.Epoch != 0 && !inTunnel:
+		// peer replaced its sockets. path likely dead, unless it already redialed us
+		pu.agent.Distrust(short, time.Now())
+		if p := pu.byShort[short]; p != nil {
+			p.doubt()
+		}
+	}
+	pu.remotes[short] = e
+	pu.agent.SetRemote(short, e.Candidates, e.Profile)
+}
+
+func (p *peer) tell(endpoints []byte) {
+	t := p.direct.Load()
+	if t == nil || len(endpoints) == 0 {
+		return
+	}
+	p.node.goroutine(func() {
+		ctx, cancel := context.WithTimeout(p.node.ctx, controlTimeout)
+		defer cancel()
+		stream, err := t.conn.OpenUniStreamSync(ctx)
+		if err != nil {
+			return
+		}
+		stream.SetWriteDeadline(time.Now().Add(controlTimeout))
+		stream.Write(endpoints)
+		stream.Close()
+	})
+}
+
+func (p *peer) controlLoop(t *tunnel) {
+	n := p.node
+	for {
+		stream, err := t.conn.AcceptUniStream(n.ctx)
+		if err != nil {
+			return
+		}
+		stream.SetReadDeadline(time.Now().Add(controlTimeout))
+		body, err := io.ReadAll(io.LimitReader(stream, wire.MaxEndpointsSize+1))
+		stream.CancelRead(0)
+		if err == nil && len(body) <= wire.MaxEndpointsSize {
+			n.punch.endpoints(p.id, body, true)
+		}
 	}
 }

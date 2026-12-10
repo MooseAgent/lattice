@@ -28,7 +28,7 @@ func (s *socket) close() {
 	s.conn.Close()
 }
 
-// puncher owns the UDP sockets and drives punch.Agent; lock order is Node, puncher, peer.
+// puncher owns the UDP sockets and drives punch.Agent. lock order: Node, puncher, peer.
 type puncher struct {
 	node       *Node
 	listen     func(ctx context.Context, port uint16) (net.PacketConn, error)
@@ -97,15 +97,15 @@ func (pu *puncher) start() error {
 	return nil
 }
 
-// rebuild replaces every socket and the agent. After a network change sing-box has
-// closed the old sockets (they are tracked connections), or they face a dead path.
+// rebuild replaces every socket and the agent: after a network change the old
+// ones are closed or face a dead path.
 func (pu *puncher) rebuild() error {
 	pu.access.Lock()
 	old := pu.sockets
 	pu.sockets = make(map[punch.SocketID]*socket)
 	pu.nextSocket = 0
 	pu.access.Unlock()
-	// outside the lock: closing waits for QUIC's reader, which may wait for us in intercept
+	// unlocked: close waits for QUIC's reader, which may wait for us in intercept
 	for _, s := range old {
 		s.close()
 	}
@@ -138,24 +138,6 @@ func (pu *puncher) rebuild() error {
 	}
 	pu.scheduleLocked()
 	return nil
-}
-
-func (pu *puncher) setRemoteLocked(short uint32, e wire.Endpoints, pathProven bool) {
-	last := pu.remotes[short]
-	switch {
-	case e.Epoch == 0:
-		e.Epoch = last.Epoch
-	case e.Epoch < last.Epoch:
-		return
-	case e.Epoch > last.Epoch && last.Epoch != 0 && !pathProven:
-		// peer replaced its sockets: the path is likely dead, unless it already redialed us
-		pu.agent.Distrust(short, time.Now())
-		if p := pu.byShort[short]; p != nil {
-			p.doubt()
-		}
-	}
-	pu.remotes[short] = e
-	pu.agent.SetRemote(short, e.Candidates, e.Profile)
 }
 
 func (pu *puncher) close() {
@@ -212,7 +194,7 @@ func addrPortOf(addr net.Addr) netip.AddrPort {
 	return netip.AddrPort{}
 }
 
-// runs on QUIC's read goroutine for every datagram on a direct socket.
+// on QUIC's read goroutine, for every datagram on a direct socket.
 func (pu *puncher) intercept(s *socket, b []byte, addr net.Addr) bool {
 	id, src := s.id, addrPortOf(addr)
 	if stun.Is(b) {
@@ -242,7 +224,7 @@ func (pu *puncher) tick() {
 	pu.scheduleLocked()
 }
 
-// scheduleLocked follows every agent call: rearm the tick and report any local change.
+// after every agent call: rearm the tick, report local changes.
 func (pu *puncher) scheduleLocked() {
 	if next := pu.agent.NextDeadline(); !next.IsZero() {
 		pu.timer.Reset(time.Until(next))
@@ -313,7 +295,7 @@ func interfaceAddrs() []netip.Addr {
 	return out
 }
 
-// netmapUpdated runs under the Node lock.
+// under Node lock.
 func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 	pu.access.Lock()
 	pu.stunServers = slices.Clone(m.STUN)
@@ -434,7 +416,7 @@ func (pu *puncher) OpenSockets(count int) []punch.SocketID {
 	return ids
 }
 
-// closing waits for QUIC's reader, which may be blocked on our lock in intercept.
+// async: close waits for QUIC's reader, which may wait for our lock in intercept.
 func (pu *puncher) CloseSocket(id punch.SocketID) {
 	if s, ok := pu.sockets[id]; ok && id != punch.MainSocket {
 		delete(pu.sockets, id)

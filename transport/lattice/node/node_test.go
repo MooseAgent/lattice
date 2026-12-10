@@ -40,7 +40,7 @@ func (h *captureHandler) SelfUpdated(self wire.Node) {
 	h.access.Unlock()
 }
 
-func (h *captureHandler) expect(t *testing.T, payload string) {
+func (h *captureHandler) expect(t testing.TB, payload string) {
 	t.Helper()
 	select {
 	case p := <-h.packets:
@@ -65,7 +65,7 @@ func (h *captureHandler) has(payload string) bool {
 	}
 }
 
-func (h *captureHandler) skipUntil(t *testing.T, payload string) {
+func (h *captureHandler) skipUntil(t testing.TB, payload string) {
 	t.Helper()
 	timeout := time.After(5 * time.Second)
 	for {
@@ -80,7 +80,7 @@ func (h *captureHandler) skipUntil(t *testing.T, payload string) {
 	}
 }
 
-func (h *captureHandler) expectNone(t *testing.T) {
+func (h *captureHandler) expectNone(t testing.TB) {
 	t.Helper()
 	select {
 	case p := <-h.packets:
@@ -105,13 +105,13 @@ func udpPacket(src, dst netip.AddrPort, payload string) []byte {
 }
 
 type mesh struct {
-	t      *testing.T
+	t      testing.TB
 	master wire.Key
 	hub    *hub.Hub
 	ids    map[string]wire.ID
 }
 
-func startSTUN(t *testing.T) netip.AddrPort {
+func startSTUN(t testing.TB) netip.AddrPort {
 	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -132,11 +132,11 @@ func startSTUN(t *testing.T) netip.AddrPort {
 	return conn.LocalAddr().(*net.UDPAddr).AddrPort()
 }
 
-func newMesh(t *testing.T, clients map[string]hub.Client, acl []hub.Rule) *mesh {
+func newMesh(t testing.TB, clients map[string]hub.Client, acl []hub.Rule) *mesh {
 	return newMeshWith(t, clients, acl, 0)
 }
 
-func newMeshWith(t *testing.T, clients map[string]hub.Client, acl []hub.Rule, netmapDelay time.Duration) *mesh {
+func newMeshWith(t testing.TB, clients map[string]hub.Client, acl []hub.Rule, netmapDelay time.Duration) *mesh {
 	m := &mesh{t: t, ids: make(map[string]wire.ID)}
 	m.master[3] = 42
 	config := hub.Config{Master: m.master, Clients: make(map[wire.ID]hub.Client), ACL: acl}
@@ -201,7 +201,7 @@ func host(s string) []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix
 
 func ap(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
 
-func waitFor(t *testing.T, what string, ok func() bool) {
+func waitFor(t testing.TB, what string, ok func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for !ok() {
