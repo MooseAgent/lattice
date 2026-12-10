@@ -46,6 +46,7 @@ type puncher struct {
 	byShort     map[uint32]*peer
 	stunServers []string
 	stunPending map[stun.TxID]stunRequest
+	observed    map[netip.AddrPort]netip.AddrPort
 	remotes     map[uint32]wire.Endpoints
 	proven      map[uint32]uint64
 	epoch       uint64
@@ -78,6 +79,7 @@ func newPuncher(n *Node, options Options) (*puncher, error) {
 		sockets:     make(map[punch.SocketID]*socket),
 		byShort:     make(map[uint32]*peer),
 		stunPending: make(map[stun.TxID]stunRequest),
+		observed:    make(map[netip.AddrPort]netip.AddrPort),
 		remotes:     make(map[uint32]wire.Endpoints),
 		proven:      make(map[uint32]uint64),
 	}
@@ -134,6 +136,7 @@ func (pu *puncher) rebuild() error {
 	pu.agent = agent
 	pu.epoch = max(uint64(time.Now().UnixNano()), pu.epoch+1)
 	clear(pu.stunPending)
+	clear(pu.observed)
 	pu.reported, pu.reportBody = wire.Endpoints{}, nil
 	for _, p := range pu.byShort {
 		p.redial()

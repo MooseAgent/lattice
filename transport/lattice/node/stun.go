@@ -115,6 +115,14 @@ func (pu *puncher) stunReply(id punch.SocketID, src netip.AddrPort, b []byte) {
 	}
 	delete(pu.stunPending, tx)
 	mapped = netip.AddrPortFrom(mapped.Addr().Unmap(), mapped.Port())
+	_, stable := pu.agent.Profile().Mapping.(punch.Independent)
+	if last, seen := pu.observed[src]; stable && seen && last != mapped {
+		// same socket, same server, new mapping: another NAT is in front of us now
+		pu.node.logger.Debug("mapped address changed from ", last, " to ", mapped, ", rebinding direct sockets")
+		pu.node.goroutine(pu.rebind)
+		return
+	}
+	pu.observed[src] = mapped
 	pu.agent.AddObservation(punch.Observation{Observer: src, Mapped: mapped, At: now})
 	pu.scheduleLocked()
 }
