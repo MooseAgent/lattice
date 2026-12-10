@@ -54,12 +54,15 @@ type Node struct {
 	key    wire.Key
 	cert   tls.Certificate
 	// one config for every listener: session tickets stay valid across socket rebuilds
-	serverTLS *tls.Config
-	handler   Handler
-	exit      string
-	flows     *flowTable
-	hub       *hubLink
-	byID      atomic.Pointer[map[wire.ID]*peer]
+	serverTLS  *tls.Config
+	egress     atomic.Pointer[netip.Addr]
+	lastRebind atomic.Int64
+	settling   atomic.Bool
+	handler    Handler
+	exit       string
+	flows      *flowTable
+	hub        *hubLink
+	byID       atomic.Pointer[map[wire.ID]*peer]
 
 	self   atomic.Pointer[wire.Node]
 	routes atomic.Pointer[routeTable]
@@ -163,8 +166,53 @@ func (n *Node) goroutine(f func()) {
 	n.wg.Go(f)
 }
 
+// routeSource asks the kernel which local address it would use toward addr. No packet is sent.
+func routeSource(addr netip.AddrPort) netip.Addr {
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return netip.Addr{}
+	}
+	defer conn.Close()
+	return conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
+}
+
+func (n *Node) noteEgress() {
+	if remote := n.hub.remote.Load(); remote != nil {
+		n.egress.Store(new(routeSource(*remote)))
+	}
+}
+
+// NetworkChanged is a hint that routes or addresses may have changed. If our
+// way out toward the hub did, everything bound to the old one is dead, and
+// waiting for it to time out would cost seconds. A change comes in steps (an
+// address goes, a route appears) and the caller may hold later hints back, so
+// this keeps looking for a while.
+func (n *Node) NetworkChanged() {
+	if !n.settling.CompareAndSwap(false, true) {
+		return
+	}
+	defer n.settling.Store(false)
+	for deadline := time.Now().Add(egressSettle); time.Now().Before(deadline) && n.ctx.Err() == nil; time.Sleep(egressPoll) {
+		remote, last := n.hub.remote.Load(), n.egress.Load()
+		if remote == nil || last == nil || routeSource(*remote) == *last {
+			continue
+		}
+		n.logger.Debug("local address toward the hub changed, rebinding")
+		n.Rebind()
+	}
+}
+
+// RebindUnlessRecent rebinds unless a rebind within the window already covered the change.
+func (n *Node) RebindUnlessRecent(window time.Duration) {
+	if time.Since(time.Unix(0, n.lastRebind.Load())) > window {
+		n.Rebind()
+	}
+}
+
 // Rebind reconnects the hub and re-learns local and reflexive addresses after a network change.
 func (n *Node) Rebind() {
+	n.lastRebind.Store(time.Now().UnixNano())
+	n.noteEgress()
 	n.hub.reset()
 	if n.punch != nil {
 		n.punch.rebind()
