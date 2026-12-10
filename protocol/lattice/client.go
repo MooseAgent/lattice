@@ -61,6 +61,8 @@ type ClientEndpoint struct {
 	started  bool
 	address  []netip.Prefix
 	addrWait chan struct{}
+	// early: rebind on the first sign of a network change, see followsRoutes
+	early bool
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.LatticeClientEndpointOptions) (adapter.Endpoint, error) {
@@ -75,7 +77,13 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if options.MTU == 0 {
 		options.MTU = defaultMTU
 	}
-	dialHub, err := newHubDialer(ctx, logger, options)
+	network := service.FromContext[adapter.NetworkManager](ctx)
+	dialCtx := ctx
+	early := followsRoutes(network, options.DialerOptions)
+	if early {
+		dialCtx = untracked(ctx)
+	}
+	dialHub, err := newHubDialer(dialCtx, logger, options)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +95,8 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		ctx:       ctx,
 		router:    router,
 		logger:    logger,
-		network:   service.FromContext[adapter.NetworkManager](ctx),
+		network:   network,
+		early:     early,
 		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
 		mtu:       options.MTU,
 		address:   options.Address,
@@ -123,7 +132,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		},
 	}
 	if !options.DisableDirect {
-		nodeOptions.ListenPacket, err = newUDPListener(ctx, options.DialerOptions)
+		nodeOptions.ListenPacket, err = newUDPListener(dialCtx, options.DialerOptions)
 		if err != nil {
 			return nil, err
 		}
@@ -229,6 +238,13 @@ func (e *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 				return err
 			}
 		}
+		if monitor := e.network.NetworkMonitor(); e.early && monitor != nil {
+			callback := monitor.RegisterCallback(func() { go e.node.NetworkChanged() })
+			scope.Add(func() error {
+				monitor.UnregisterCallback(callback)
+				return nil
+			})
+		}
 		return e.node.Start()
 	}
 	return nil
@@ -295,7 +311,11 @@ func (e *ClientEndpoint) WritePackets(packets [][]byte) error {
 }
 
 func (e *ClientEndpoint) InterfaceUpdated(ctx context.Context) {
-	e.node.Rebind()
+	if e.early {
+		e.node.RebindUnlessRecent(interfaceSettle)
+	} else {
+		e.node.Rebind()
+	}
 }
 
 func (e *ClientEndpoint) waitReady(ctx context.Context) error {
