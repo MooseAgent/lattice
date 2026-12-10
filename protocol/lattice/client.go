@@ -13,7 +13,6 @@ import (
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/iponly"
-	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -21,7 +20,6 @@ import (
 	"github.com/sagernet/sing-box/transport/device"
 	"github.com/sagernet/sing-box/transport/lattice/node"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
-	"github.com/sagernet/sing-box/transport/v2ray"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -62,7 +60,7 @@ type ClientEndpoint struct {
 	started  bool
 	address  []netip.Prefix
 	addrWait chan struct{}
-	// early: rebind on the first sign of a network change, see followsRoutes
+	// early: rebind on first sign of a network change. see followsRoutes
 	early            bool
 	defaultInterface atomic.Int64
 }
@@ -144,81 +142,6 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		return nil, err
 	}
 	return e, nil
-}
-
-func newHubDialer(ctx context.Context, logger log.ContextLogger, options option.LatticeClientEndpointOptions) (func(context.Context) (net.Conn, error), error) {
-	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
-		Context:          ctx,
-		Options:          options.DialerOptions,
-		RemoteIsDomain:   options.ServerIsDomain(),
-		ResolverOnDetour: true,
-		NewDialer:        true,
-	})
-	if err != nil {
-		return nil, err
-	}
-	server := options.ServerOptions.Build()
-	tlsConfig, err := tls.NewClientWithOptions(tls.ClientOptions{
-		Context:        ctx,
-		Logger:         logger,
-		ServerAddress:  options.Server,
-		Options:        common.PtrValueOrDefault(options.TLS),
-		DomainResolver: options.DomainResolver,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if options.Transport != nil {
-		transport, err := v2ray.NewClientTransport(ctx, outboundDialer, server, hubTransport(*options.Transport), tlsConfig)
-		if err != nil {
-			return nil, E.Cause(err, "create client transport: ", options.Transport.Type)
-		}
-		return transport.DialContext, nil
-	}
-	return func(ctx context.Context) (net.Conn, error) {
-		conn, err := outboundDialer.DialContext(ctx, N.NetworkTCP, server)
-		if err != nil || tlsConfig == nil {
-			return conn, err
-		}
-		tlsConn, err := tls.ClientHandshake(ctx, conn, tlsConfig)
-		if err != nil {
-			conn.Close()
-			return nil, err
-		}
-		return tlsConn, nil
-	}, nil
-}
-
-func hubLinkInClear(options option.LatticeClientEndpointOptions) bool {
-	if options.TLS != nil && options.TLS.Enabled || options.Transport != nil && options.Transport.Type == C.V2RayTransportTypeQUIC {
-		return false
-	}
-	server := options.ServerOptions.Build()
-	if server.IsDomain() {
-		return server.Fqdn != "localhost"
-	}
-	return !server.Addr.IsLoopback()
-}
-
-// direct sockets bypass detour: hole punching needs real UDP.
-func newUDPListener(ctx context.Context, options option.DialerOptions) (func(context.Context, uint16) (net.PacketConn, error), error) {
-	options.Detour = ""
-	ephemeral, err := dialer.NewDefault(ctx, options)
-	if err != nil {
-		return nil, err
-	}
-	return func(ctx context.Context, port uint16) (net.PacketConn, error) {
-		if port == 0 {
-			return ephemeral.ListenPacket(ctx, M.Socksaddr{})
-		}
-		bound := options
-		bound.UDPBindPort = port
-		d, err := dialer.NewDefault(ctx, bound)
-		if err != nil {
-			return nil, err
-		}
-		return d.ListenPacket(ctx, M.Socksaddr{})
-	}, nil
 }
 
 func (e *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -311,29 +234,6 @@ func (e *ClientEndpoint) writePacketBuffers(buffers []*buf.Buffer) error {
 func (e *ClientEndpoint) WritePackets(packets [][]byte) error {
 	e.node.WritePackets(packets)
 	return nil
-}
-
-func (e *ClientEndpoint) InterfaceUpdated(ctx context.Context) {
-	if !e.early {
-		e.node.Rebind()
-		return
-	}
-	index := e.interfaceIndex()
-	if last := e.defaultInterface.Swap(index); last != index && last != unknownInterface {
-		e.node.RebindUnlessRecent(interfaceSettle)
-	} else {
-		// same interface: the node's own checks decide
-		go e.node.NetworkChanged()
-	}
-}
-
-func (e *ClientEndpoint) interfaceIndex() int64 {
-	if monitor := e.network.InterfaceMonitor(); monitor != nil {
-		if defaultInterface := monitor.DefaultInterface(); defaultInterface != nil {
-			return int64(defaultInterface.Index)
-		}
-	}
-	return unknownInterface
 }
 
 func (e *ClientEndpoint) waitReady(ctx context.Context) error {

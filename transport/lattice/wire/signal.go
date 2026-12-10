@@ -20,9 +20,8 @@ type endpointsJSON struct {
 	Epoch      uint64          `json:"epoch,omitempty"`
 }
 
-// Endpoints is what a node reports about reaching it directly. Epoch grows each
-// time the node replaces its sockets, so peers know paths to the old ones are dead;
-// zero means unknown.
+// Endpoints: how to reach a node directly. Epoch grows when the node replaces
+// its sockets, so paths to the old ones are known dead. zero: unknown.
 type Endpoints struct {
 	Candidates []punch.Candidate
 	Profile    punch.Profile

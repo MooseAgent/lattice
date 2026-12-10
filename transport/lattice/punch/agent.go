@@ -314,8 +314,7 @@ func (a *Agent) NoteActivity(peerID uint32, now time.Time) {
 	}
 }
 
-// Heard records authenticated traffic from the peer on its current path,
-// which proves the path as well as a pong does.
+// Heard: authenticated traffic on the current path. proves it as a pong does.
 func (a *Agent) Heard(peerID uint32, socket SocketID, addr netip.AddrPort, now time.Time) {
 	p, ok := a.peers[peerID]
 	if !ok {
@@ -326,8 +325,8 @@ func (a *Agent) Heard(peerID uint32, socket SocketID, addr netip.AddrPort, now t
 	}
 }
 
-// Adopt takes a path that an authenticated tunnel already runs on, for example
-// after the peer moved and dialed us from its new address.
+// Adopt: an authenticated tunnel already runs on this path, e.g. the peer
+// moved and dialed us from its new address.
 func (a *Agent) Adopt(peerID uint32, socket SocketID, addr netip.AddrPort, rtt time.Duration, now time.Time) {
 	p, ok := a.peers[peerID]
 	if !ok {
@@ -352,8 +351,8 @@ func (a *Agent) Adopt(peerID uint32, socket SocketID, addr netip.AddrPort, rtt t
 	a.report(p)
 }
 
-// Distrust follows a hint that the path may be dead: trust runs out soon
-// unless the path answers, and any candidate that answers first takes over.
+// Distrust: hint that the path died. trust runs out soon unless it answers;
+// any candidate that answers first takes over.
 func (a *Agent) Distrust(peerID uint32, now time.Time) {
 	p, ok := a.peers[peerID]
 	if !ok {
