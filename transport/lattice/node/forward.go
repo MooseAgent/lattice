@@ -78,7 +78,7 @@ func (n *Node) receive(p *peer, packet []byte, now time.Time) {
 	} else if !n.flows.replyTo(flow, p.id, now) {
 		return
 	}
-	n.handler.DeliverPackets([][]byte{packet})
+	n.inbox.push(packet, now)
 }
 
 func (n *Node) hubRelay(from wire.ID, packet []byte) {

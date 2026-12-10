@@ -218,7 +218,7 @@ func (e *ClientEndpoint) DeliverPackets(packets [][]byte) {
 		common.Must1(buffer.Write(packet))
 		buffers = append(buffers, buffer)
 	}
-	err := e.device.WriteInboundBuffers(buffers)
+	err := e.device.WaitWriteInboundBuffers(buffers)
 	buf.ReleaseMulti(buffers)
 	if err != nil {
 		e.logger.Debug("deliver packets: ", err)
