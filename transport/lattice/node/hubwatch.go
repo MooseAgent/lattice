@@ -121,17 +121,23 @@ func (h *hubLink) prepare(ctx context.Context, s *standby, old net.Conn, owing i
 // watchdog catches a path that died with no error. Sent but silent for a short
 // budget: ping, and prepare a standby, which is cheap since the old connection
 // stays in use. Silent for two long budgets: close.
-func (h *hubLink) watchdog(ctx context.Context, conn net.Conn, probe chan<- struct{}, spare *standby) {
+func (h *hubLink) watchdog(ctx context.Context, conn net.Conn, spare *standby) {
 	tick := time.NewTicker(hubWatchdogTick)
 	defer tick.Stop()
 	var probed int64
+	pinged := time.Now()
 	for {
+		var now time.Time
 		select {
-		case <-tick.C:
+		case now = <-tick.C:
 		case <-ctx.Done():
 			return
 		}
-		silent, owing := h.owed.age(time.Now())
+		if now.Sub(pinged) >= hubPingInterval {
+			pinged = now
+			h.sendPing()
+		}
+		silent, owing := h.owed.age(now)
 		if owing == 0 {
 			continue
 		}
@@ -141,11 +147,8 @@ func (h *hubLink) watchdog(ctx context.Context, conn net.Conn, probe chan<- stru
 			return
 		}
 		if silent > max(hubStandbyMin, h.rto()) && probed != owing {
-			probed = owing
-			select {
-			case probe <- struct{}{}:
-			default:
-			}
+			probed, pinged = owing, now
+			h.sendPing()
 			// a hub that never answered would only be asked again, for ever
 			if h.heard.Load() {
 				spare.start(func() { h.prepare(ctx, spare, conn, owing) })

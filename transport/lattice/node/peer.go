@@ -86,7 +86,7 @@ func (p *peer) send(packet []byte, now time.Time) {
 		}
 	}
 	if !sent || p.suspect.Load() {
-		p.node.hub.sendRelay(p.id, packet)
+		p.node.hub.sendRelay(p.id, packet, now)
 	}
 }
 

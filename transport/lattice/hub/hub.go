@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-box/transport/lattice/outbox"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -18,7 +19,6 @@ import (
 const (
 	helloTimeout = 10 * time.Second
 	writeTimeout = 10 * time.Second
-	sendQueue    = 512
 )
 
 type Hub struct {
@@ -37,7 +37,7 @@ type Hub struct {
 type session struct {
 	id   wire.ID
 	conn net.Conn
-	send chan []byte
+	out  *outbox.Outbox
 	done chan struct{}
 	once sync.Once
 }
@@ -47,18 +47,6 @@ func (s *session) close() {
 		close(s.done)
 		s.conn.Close()
 	})
-}
-
-// enqueue drops when the client is slow; relayed payloads are datagrams.
-func (s *session) enqueue(frame []byte) bool {
-	select {
-	case s.send <- frame:
-		return true
-	case <-s.done:
-		return false
-	default:
-		return false
-	}
 }
 
 func New(config Config, logger logger.ContextLogger) (*Hub, error) {
@@ -110,7 +98,7 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 	}
 	conn.SetReadDeadline(time.Time{})
 
-	s := &session{id: id, conn: conn, send: make(chan []byte, sendQueue), done: make(chan struct{})}
+	s := &session{id: id, conn: conn, out: outbox.New(), done: make(chan struct{})}
 	if !h.register(s) {
 		return net.ErrClosed
 	}
@@ -126,13 +114,13 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 		}
 		switch frame.Type {
 		case wire.FrameRelay, wire.FrameSignal:
-			h.forward(s, frame)
+			h.forward(s, frame, time.Now())
 		case wire.FrameEndpoints:
 			if len(frame.Body) <= wire.MaxEndpointsSize {
 				h.setEndpoints(s.id, frame.Body)
 			}
 		case wire.FramePing:
-			s.enqueue(wire.AppendFrame(nil, wire.FramePong, frame.Body))
+			s.out.State(outbox.Slot{Type: wire.FramePong}, wire.AppendFrame(nil, wire.FramePong, frame.Body))
 		}
 	}
 }
@@ -149,7 +137,7 @@ func (h *Hub) reject(conn net.Conn, reason string) {
 	conn.Write(wire.AppendFrame(nil, wire.FrameReject, []byte(reason)))
 }
 
-// the netmap is built and queued under the lock, so no endpoint update can slip past it.
+// netmap built and queued under the lock: no endpoint update slips past it.
 func (h *Hub) register(s *session) bool {
 	h.access.Lock()
 	if h.closed {
@@ -159,11 +147,13 @@ func (h *Hub) register(s *session) bool {
 	old := h.sessions[s.id]
 	h.sessions[s.id] = s
 	netmap, _ := json.Marshal(h.registry.netmap(h.master, s.id, h.stun, h.endpoints))
-	frame := wire.AppendFrame(nil, wire.FrameNetmap, netmap)
+	send := func() {
+		s.out.State(outbox.Slot{Type: wire.FrameNetmap}, wire.AppendFrame(nil, wire.FrameNetmap, netmap))
+	}
 	if h.netmapDelay > 0 {
-		time.AfterFunc(h.netmapDelay, func() { s.enqueue(frame) })
+		time.AfterFunc(h.netmapDelay, send)
 	} else {
-		s.send <- frame
+		send()
 	}
 	h.access.Unlock()
 	if old != nil {
@@ -178,7 +168,7 @@ func (h *Hub) unregister(s *session) {
 		delete(h.sessions, s.id)
 		if _, ok := h.endpoints[s.id]; ok {
 			delete(h.endpoints, s.id)
-			h.broadcastLocked(s.id, wire.AppendFrame(nil, wire.FrameEndpoints, s.id[:]))
+			h.broadcastEndpointsLocked(s.id, nil)
 		}
 	}
 	h.access.Unlock()
@@ -192,13 +182,15 @@ func (h *Hub) setEndpoints(id wire.ID, body []byte) {
 		return
 	}
 	h.endpoints[id] = body
-	h.broadcastLocked(id, wire.AppendFrame(nil, wire.FrameEndpoints, id[:], body))
+	h.broadcastEndpointsLocked(id, body)
 }
 
-func (h *Hub) broadcastLocked(from wire.ID, frame []byte) {
+// empty body: the client is gone
+func (h *Hub) broadcastEndpointsLocked(from wire.ID, body []byte) {
+	frame := wire.AppendFrame(nil, wire.FrameEndpoints, from[:], body)
 	for id, s := range h.sessions {
 		if h.registry.related(from, id) {
-			s.enqueue(frame)
+			s.out.State(outbox.Slot{Type: wire.FrameEndpoints, Peer: from}, frame)
 		}
 	}
 }
@@ -206,13 +198,17 @@ func (h *Hub) broadcastLocked(from wire.ID, frame []byte) {
 func (h *Hub) writeLoop(s *session) {
 	defer s.close()
 	for {
-		select {
-		case frame := <-s.send:
-			s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-			if _, err := s.conn.Write(frame); err != nil {
+		frame, waiting := s.out.Next(time.Now())
+		if !waiting {
+			select {
+			case <-s.out.Ready():
+				continue
+			case <-s.done:
 				return
 			}
-		case <-s.done:
+		}
+		s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+		if _, err := s.conn.Write(frame); err != nil {
 			return
 		}
 	}
@@ -227,12 +223,19 @@ func (h *Hub) peerSession(from *session, to wire.ID) *session {
 	return h.sessions[to]
 }
 
-func (h *Hub) forward(from *session, frame wire.Frame) {
+func (h *Hub) forward(from *session, frame wire.Frame, now time.Time) {
 	to, payload, err := wire.SplitAddressed(frame.Body)
 	if err != nil {
 		return
 	}
-	if target := h.peerSession(from, to); target != nil {
-		target.enqueue(wire.AppendFrame(nil, frame.Type, from.id[:], payload))
+	target := h.peerSession(from, to)
+	if target == nil {
+		return
+	}
+	forwarded := wire.AppendFrame(nil, frame.Type, from.id[:], payload)
+	if frame.Type == wire.FrameSignal {
+		target.out.Signal(forwarded, now)
+	} else {
+		target.out.Data(forwarded, now)
 	}
 }
