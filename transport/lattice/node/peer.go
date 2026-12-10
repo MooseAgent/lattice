@@ -31,6 +31,10 @@ const (
 	primeTries = 3
 	primeRetry = time.Second
 
+	egressSettle = 1500 * time.Millisecond
+
+	egressPoll = 25 * time.Millisecond
+
 	watchInterval = 50 * time.Millisecond
 	// ack delay plus one watch tick
 	suspectSlack = 75 * time.Millisecond

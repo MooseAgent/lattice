@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,10 +28,13 @@ type fakeHub struct {
 	frames chan wire.Frame
 	conns  chan net.Conn
 	pong   bool
+	dialed atomic.Int32
+	deaf   atomic.Int32 // connections up to this one stop answering pings
 }
 
 func (f *fakeHub) dial(ctx context.Context) (net.Conn, error) {
 	client, server := net.Pipe()
+	index := f.dialed.Add(1)
 	f.conns <- server
 	go func() {
 		reader := bufio.NewReader(server)
@@ -43,7 +47,7 @@ func (f *fakeHub) dial(ctx context.Context) (net.Conn, error) {
 				continue
 			}
 			if frame.Type == wire.FramePing {
-				if f.pong {
+				if f.pong && index > f.deaf.Load() {
 					server.Write(wire.AppendFrame(nil, wire.FramePong, frame.Body))
 				}
 				continue
@@ -133,4 +137,30 @@ func TestHubSilentPathReconnects(t *testing.T) {
 	elapsed := time.Since(started)
 	require.Greater(t, elapsed, 2*hubSilenceMin+hubBackoffMin-time.Second/2)
 	require.Less(t, elapsed, 2*hubSilenceMin+hubBackoffMin+time.Second/2)
+}
+
+// a connection that goes quiet is replaced by a standby, without waiting for
+// it to be declared dead.
+func TestHubStandbyTakesOver(t *testing.T) {
+	h, f, handler := startLink(t, true)
+	receive(t, f.conns, time.Second)
+	receive(t, handler.connected, time.Second)
+	for !h.heard.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	f.deaf.Store(1)
+	started := time.Now()
+	var peer wire.ID
+	h.sendRelay(peer, relayTo(1))
+	receive(t, f.frames, time.Second)
+	receive(t, f.conns, 2*time.Second)
+	receive(t, handler.connected, time.Second)
+	elapsed := time.Since(started)
+	require.Greater(t, elapsed, hubStandbyMin-50*time.Millisecond)
+	require.Less(t, elapsed, hubSilenceMin)
+	require.True(t, h.up.Load())
+	h.sendRelay(peer, relayTo(2))
+	_, payload, err := wire.SplitAddressed(receive(t, f.frames, time.Second).Body)
+	require.NoError(t, err)
+	require.Equal(t, relayTo(2), payload)
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ const (
 	hubEarlyFrames   = 256
 	hubFrameMaxAge   = time.Second
 	hubSilenceMin    = time.Second
+	hubStandbyMin    = 400 * time.Millisecond
 	hubWatchdogTick  = 100 * time.Millisecond
 )
 
@@ -81,7 +83,9 @@ type hubLink struct {
 	rttVar  atomic.Int64
 	up      atomic.Bool
 	owed    atomic.Int64
+	heard   atomic.Bool // this session received something
 	cancel  atomic.Pointer[context.CancelFunc]
+	remote  atomic.Pointer[netip.AddrPort]
 	carry   *queued // taken by a writer that died before sending it; sessions run one at a time
 }
 
@@ -154,13 +158,28 @@ func (h *hubLink) sendSignal(to wire.ID, payload []byte) bool {
 	return h.enqueue(wire.AppendFrame(nil, wire.FrameSignal, to[:], payload))
 }
 
+// standbyBudget is the silence after which a second connection is prepared.
+// It may be short: the old connection stays in use until the new one is up,
+// so a false alarm costs one handshake.
+func (h *hubLink) standbyBudget() time.Duration {
+	return max(hubStandbyMin, h.RTT()+4*time.Duration(h.rttVar.Load()))
+}
+
 func (h *hubLink) run(ctx context.Context) {
 	backoff := hubBackoffMin
+	var conn net.Conn
 	for ctx.Err() == nil {
 		started := time.Now()
-		err := h.session(ctx)
+		successor, err := h.session(ctx, conn)
 		if ctx.Err() != nil {
+			if successor != nil {
+				abort(successor)
+			}
 			return
+		}
+		if conn = successor; conn != nil {
+			h.node.logger.Debug("hub connection replaced after silence")
+			continue
 		}
 		if time.Since(started) > hubStableSession {
 			backoff = 0
@@ -195,34 +214,111 @@ type rejectError string
 
 func (e rejectError) Error() string { return "rejected: " + string(e) }
 
-func (h *hubLink) session(ctx context.Context) error {
+// connect dials and sends the hello; from then on the hub sends to this connection only.
+func (h *hubLink) connect(ctx context.Context) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, hubDialTimeout)
+	defer cancel()
+	conn, err := h.dial(ctx)
+	if err != nil {
+		return nil, dialError{err}
+	}
+	stop := context.AfterFunc(ctx, func() { abort(conn) })
+	_, err = conn.Write(wire.AppendFrame(nil, wire.FrameHello, wire.SealHello(h.node.id, h.node.key)))
+	if !stop() || err != nil {
+		abort(conn)
+		return nil, E.Cause(E.Errors(err, ctx.Err()), "hello")
+	}
+	return conn, nil
+}
+
+// standby is a second connection prepared while the first is silent.
+type standby struct {
+	access sync.Mutex
+	busy   bool
+	over   bool
+	conn   net.Conn
+	done   sync.WaitGroup
+}
+
+func (s *standby) start(prepare func()) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	if s.busy || s.over {
+		return
+	}
+	s.busy = true
+	s.done.Go(func() {
+		prepare()
+		s.access.Lock()
+		s.busy = false
+		s.access.Unlock()
+	})
+}
+
+// prepare connects again and, unless the old connection has spoken meanwhile,
+// takes over from it.
+func (h *hubLink) prepare(ctx context.Context, s *standby, old net.Conn, owed int64) {
+	dialCtx, cancel := context.WithTimeout(ctx, hubDialTimeout)
+	conn, err := h.dial(dialCtx)
+	cancel()
+	if err != nil {
+		return
+	}
+	s.access.Lock()
+	stale := s.over || h.owed.Load() != owed
+	s.access.Unlock()
+	if stale {
+		abort(conn)
+		return
+	}
+	stop := time.AfterFunc(hubDialTimeout, func() { abort(conn) })
+	_, err = conn.Write(wire.AppendFrame(nil, wire.FrameHello, wire.SealHello(h.node.id, h.node.key)))
+	if !stop.Stop() || err != nil {
+		abort(conn)
+		return
+	}
+	s.access.Lock()
+	s.conn = conn
+	s.access.Unlock()
+	abort(old)
+}
+
+// session runs one hub connection to its end. It returns a successor when a
+// standby connection took over.
+func (h *hubLink) session(ctx context.Context, conn net.Conn) (successor net.Conn, err error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	h.cancel.Store(&cancel)
 	defer h.cancel.Store(nil)
-	dialCtx, dialDone := context.WithTimeout(sessionCtx, hubDialTimeout)
-	conn, err := h.dial(dialCtx)
-	dialDone()
-	if err != nil {
-		return dialError{err}
+	if conn == nil {
+		if conn, err = h.connect(sessionCtx); err != nil {
+			return nil, err
+		}
 	}
 	defer abort(conn)
 	context.AfterFunc(sessionCtx, func() { abort(conn) })
-	conn.SetWriteDeadline(time.Now().Add(hubWriteTimeout))
-	if _, err = conn.Write(wire.AppendFrame(nil, wire.FrameHello, wire.SealHello(h.node.id, h.node.key))); err != nil {
-		return E.Cause(err, "hello")
+	if remote, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		h.remote.Store(new(remote.AddrPort()))
+		h.node.noteEgress()
 	}
 	h.owed.Store(0)
+	h.heard.Store(false)
 	h.up.Store(true)
 	probe := make(chan struct{}, 1)
+	spare := new(standby)
 	var writer sync.WaitGroup
 	writer.Go(func() { h.writeLoop(sessionCtx, conn, probe) })
 	defer func() {
+		spare.access.Lock()
+		spare.over = true
+		spare.access.Unlock()
 		cancel()
 		writer.Wait()
-		h.up.Store(false)
+		spare.done.Wait()
+		successor = spare.conn
+		h.up.Store(successor != nil)
 	}()
-	go h.watchdog(sessionCtx, conn, probe)
+	go h.watchdog(sessionCtx, conn, probe, spare)
 	h.handler.hubConnected()
 
 	reader := bufio.NewReader(conn)
@@ -230,16 +326,17 @@ func (h *hubLink) session(ctx context.Context) error {
 		conn.SetReadDeadline(time.Now().Add(hubReadTimeout))
 		frame, err := wire.ReadFrame(reader)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		h.owed.Store(0)
+		h.heard.Store(true)
 		switch frame.Type {
 		case wire.FrameReject:
-			return rejectError(frame.Body)
+			return nil, rejectError(frame.Body)
 		case wire.FrameNetmap:
 			var m wire.Netmap
 			if err = json.Unmarshal(frame.Body, &m); err != nil {
-				return E.Cause(err, "decode netmap")
+				return nil, E.Cause(err, "decode netmap")
 			}
 			h.handler.hubNetmap(m)
 		case wire.FrameRelay:
@@ -311,9 +408,10 @@ func (h *hubLink) writeLoop(ctx context.Context, conn net.Conn, probe <-chan str
 	}
 }
 
-// watchdog catches a path that died without an error: when something sent has
-// gone unanswered for one silence budget it pings, and after two it gives up.
-func (h *hubLink) watchdog(ctx context.Context, conn net.Conn, probe chan<- struct{}) {
+// watchdog catches a path that died without an error. When something sent has
+// gone unanswered for a standby budget it pings and prepares a replacement;
+// after two silence budgets it gives up on the connection either way.
+func (h *hubLink) watchdog(ctx context.Context, conn net.Conn, probe chan<- struct{}, spare *standby) {
 	tick := time.NewTicker(hubWatchdogTick)
 	defer tick.Stop()
 	var probed int64
@@ -334,11 +432,15 @@ func (h *hubLink) watchdog(ctx context.Context, conn net.Conn, probe chan<- stru
 			abort(conn)
 			return
 		}
-		if silent > budget && probed != owed {
+		if silent > h.standbyBudget() && probed != owed {
 			probed = owed
 			select {
 			case probe <- struct{}{}:
 			default:
+			}
+			// a hub that never answered would only be asked again, at once and for ever
+			if h.heard.Load() {
+				spare.start(func() { h.prepare(ctx, spare, conn, owed) })
 			}
 		}
 	}
