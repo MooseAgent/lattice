@@ -95,9 +95,12 @@ type world struct {
 
 	coreIn io.WriteCloser
 	stats  atomic.Pointer[coreStats]
-	sent   atomic.Uint64
-	recv   atomic.Uint64
-	sunk   atomic.Uint64
+
+	seriesAccess sync.Mutex
+	series       []sample
+	sent         atomic.Uint64
+	recv         atomic.Uint64
+	sunk         atomic.Uint64
 
 	replyAccess sync.Mutex
 	replies     []time.Time
@@ -279,6 +282,9 @@ func newWorld(t *testing.T, aNets []network, bNet network) *world {
 		var s coreStats
 		if json.Unmarshal([]byte(line), &s) == nil && s.Bytes != nil {
 			w.stats.Store(&s)
+			w.seriesAccess.Lock()
+			w.series = append(w.series, w.snapshot())
+			w.seriesAccess.Unlock()
 		}
 	}))
 	select {

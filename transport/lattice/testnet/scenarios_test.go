@@ -111,6 +111,37 @@ func (w *world) requireDirect(within time.Duration, via string) time.Duration {
 	return time.Since(start)
 }
 
+const settled = 500 * time.Millisecond
+
+// directAfter returns how long after t0 the traffic moved off the relay for
+// good: the first moment from which, for a settled span, both directions flow
+// directly (through via, if set) and the relay carries next to nothing.
+func (w *world) directAfter(t0 time.Time, via string, within time.Duration) time.Duration {
+	w.t.Helper()
+	for deadline := t0.Add(within); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		w.seriesAccess.Lock()
+		series := slices.Clone(w.series)
+		w.seriesAccess.Unlock()
+		for i, from := range series {
+			if from.at.Before(t0) {
+				continue
+			}
+			for _, to := range series[i+1:] {
+				if to.at.Sub(from.at) < settled {
+					continue
+				}
+				ab, ba, relay := to.directAB-from.directAB, to.directBA-from.directBA, to.relay-from.relay
+				if ab > 0 && ba > 0 && relay*20 < ab && (via == "" || to.directVia[via] > from.directVia[via]) {
+					return from.at.Sub(t0)
+				}
+				break
+			}
+		}
+	}
+	w.t.Fatalf("no direct path within %v (via %q)", within, via)
+	return 0
+}
+
 func (w *world) requireConnected(within time.Duration) time.Duration {
 	w.t.Helper()
 	start := time.Now()
@@ -254,7 +285,11 @@ func TestNetworkSwitch(t *testing.T) {
 	if gap, _ := w.outage(t0, 10*time.Second); gap > 700*time.Millisecond {
 		t.Errorf("switch interrupted traffic for %v, want at most 700 ms", gap)
 	}
-	t.Logf("direct over cellular after %v", w.requireDirect(60*time.Second, "a-cell"))
+	back := w.directAfter(t0, "a-cell", 60*time.Second)
+	t.Logf("direct over cellular %v after the switch", back.Round(10*time.Millisecond))
+	if back > 2*time.Second {
+		t.Errorf("direct path took %v to return, want at most 2 s", back)
+	}
 	w.requireDelivery(1)
 }
 
