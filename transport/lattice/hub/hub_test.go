@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/transport/lattice/outbox"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 	"github.com/sagernet/sing/common/logger"
 )
@@ -222,5 +223,55 @@ func TestHubEndpointCache(t *testing.T) {
 	}
 	if _, m := f.connect(c); endpointsOf(m, a) != "" {
 		t.Fatal("endpoints kept after disconnect")
+	}
+}
+
+// a client slow to read, with relayed traffic piling up for it, still gets
+// its control frames first and only the newest endpoints of a peer.
+func TestHubControlPassesRelayedData(t *testing.T) {
+	a, b := wire.NewID(), wire.NewID()
+	f := newFixture(t, map[wire.ID]Client{
+		a: {Address: host("100.100.0.1/32"), Tags: []string{"x"}},
+		b: {Address: host("100.100.0.2/32"), Tags: []string{"x"}},
+	}, []Rule{{From: []string{AnyTag}, To: []string{AnyTag}}})
+	ca, _ := f.connect(a)
+	cb, _ := f.connect(b)
+
+	for range 4 * outbox.MaxData {
+		ca.send(wire.FrameRelay, b[:], []byte("packet"))
+	}
+	ca.send(wire.FrameSignal, b[:], []byte("signal"))
+	ca.send(wire.FrameEndpoints, []byte(`{"old":1}`))
+	ca.send(wire.FrameEndpoints, []byte(`{"new":1}`))
+	ca.send(wire.FramePing, []byte("12345678"))
+	if pong := ca.read(); pong.Type != wire.FramePong {
+		t.Fatalf("got frame %d, want pong", pong.Type)
+	}
+
+	frame := cb.read()
+	if frame.Type == wire.FrameRelay {
+		// the one frame the writer already held when b stopped reading
+		frame = cb.read()
+	}
+	if _, body, _ := wire.SplitAddressed(frame.Body); frame.Type != wire.FrameEndpoints || string(body) != `{"new":1}` {
+		t.Fatalf("got frame %d %q, want the newest endpoints", frame.Type, body)
+	}
+	if frame = cb.read(); frame.Type != wire.FrameSignal {
+		t.Fatalf("got frame %d, want the signal", frame.Type)
+	}
+	relayed := 0
+	for {
+		cb.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		frame, err := wire.ReadFrame(cb.reader)
+		if err != nil {
+			break
+		}
+		if frame.Type != wire.FrameRelay {
+			t.Fatalf("got frame %d after control", frame.Type)
+		}
+		relayed++
+	}
+	if relayed != outbox.MaxData {
+		t.Fatalf("%d relayed frames kept, want %d", relayed, outbox.MaxData)
 	}
 }

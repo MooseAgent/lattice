@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/transport/lattice/outbox"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -23,9 +24,6 @@ const (
 	hubBackoffMin    = time.Second
 	hubBackoffMax    = 30 * time.Second
 	hubStableSession = 5 * time.Second
-	hubSendQueue     = 1024
-	hubEarlyFrames   = 256
-	hubFrameMaxAge   = time.Second
 )
 
 type hubHandler interface {
@@ -34,11 +32,6 @@ type hubHandler interface {
 	hubSignal(from wire.ID, payload []byte)
 	hubEndpoints(from wire.ID, body []byte)
 	hubConnected()
-}
-
-type queued struct {
-	frame []byte
-	at    time.Time
 }
 
 type (
@@ -54,25 +47,25 @@ type hubLink struct {
 	node    *Node
 	handler hubHandler
 	dial    func(ctx context.Context) (net.Conn, error)
-	outbox  chan queued
+	out     *outbox.Outbox
 	kick    chan struct{}
 	cancel  atomic.Pointer[context.CancelFunc]
 	remote  atomic.Pointer[netip.AddrPort]
-	up      atomic.Bool
 	// heard: this session received something
 	heard  atomic.Bool
 	owed   debt
 	rtt    atomic.Int64
 	rttVar atomic.Int64
 	// frame a dead writer took but did not send. sessions run one at a time.
-	carry *queued
+	carry     []byte
+	carriedAt time.Time
 }
 
 func newHubLink(node *Node, handler hubHandler, dial func(context.Context) (net.Conn, error)) *hubLink {
 	return &hubLink{
 		node: node, handler: handler, dial: dial,
-		outbox: make(chan queued, hubSendQueue),
-		kick:   make(chan struct{}, 1),
+		out:  outbox.New(),
+		kick: make(chan struct{}, 1),
 	}
 }
 
@@ -87,33 +80,21 @@ func (h *hubLink) reset() {
 	}
 }
 
-// frames queued while down leave after the next hello, unless older than
-// hubFrameMaxAge by then. past hubEarlyFrames the oldest go.
-func (h *hubLink) enqueue(frame []byte) bool {
-	if !h.up.Load() && len(h.outbox) >= hubEarlyFrames {
-		select {
-		case <-h.outbox:
-		default:
-		}
-	}
-	select {
-	case h.outbox <- queued{frame, time.Now()}:
-		return true
-	default:
-		return false
-	}
+func (h *hubLink) sendRelay(to wire.ID, payload []byte, now time.Time) {
+	h.out.Data(wire.AppendFrame(nil, wire.FrameRelay, to[:], payload), now)
 }
 
-func (h *hubLink) sendRelay(to wire.ID, payload []byte) bool {
-	return h.enqueue(wire.AppendFrame(nil, wire.FrameRelay, to[:], payload))
+func (h *hubLink) sendEndpoints(body []byte) {
+	h.out.State(outbox.Slot{Type: wire.FrameEndpoints}, wire.AppendFrame(nil, wire.FrameEndpoints, body))
 }
 
-func (h *hubLink) sendEndpoints(body []byte) bool {
-	return h.enqueue(wire.AppendFrame(nil, wire.FrameEndpoints, body))
+func (h *hubLink) sendSignal(to wire.ID, payload []byte) {
+	h.out.Signal(wire.AppendFrame(nil, wire.FrameSignal, to[:], payload), time.Now())
 }
 
-func (h *hubLink) sendSignal(to wire.ID, payload []byte) bool {
-	return h.enqueue(wire.AppendFrame(nil, wire.FrameSignal, to[:], payload))
+func (h *hubLink) sendPing() {
+	ping := binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixNano()))
+	h.out.State(outbox.Slot{Type: wire.FramePing}, wire.AppendFrame(nil, wire.FramePing, ping))
 }
 
 func (h *hubLink) run(ctx context.Context) {
@@ -203,18 +184,16 @@ func (h *hubLink) session(ctx context.Context, conn net.Conn) (successor net.Con
 	}
 	h.owed.settle()
 	h.heard.Store(false)
-	h.up.Store(true)
-	probe := make(chan struct{}, 1)
+	h.sendPing()
 	spare := new(standby)
 	var writer sync.WaitGroup
-	writer.Go(func() { h.writeLoop(ctx, conn, probe) })
+	writer.Go(func() { h.writeLoop(ctx, conn) })
 	defer func() {
 		cancel()
 		writer.Wait()
 		successor = spare.end()
-		h.up.Store(successor != nil)
 	}()
-	go h.watchdog(ctx, conn, probe, spare)
+	go h.watchdog(ctx, conn, spare)
 	h.handler.hubConnected()
 	return nil, h.readLoop(conn)
 }
@@ -258,54 +237,38 @@ func (h *hubLink) readLoop(conn net.Conn) error {
 	}
 }
 
-func pingFrame() []byte {
-	return wire.AppendFrame(nil, wire.FramePing, binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixNano())))
-}
-
-func (h *hubLink) writeLoop(ctx context.Context, conn net.Conn, probe <-chan struct{}) {
-	ping := time.NewTicker(hubPingInterval)
-	defer ping.Stop()
+func (h *hubLink) writeLoop(ctx context.Context, conn net.Conn) {
 	write := func(frame []byte) bool {
-		conn.SetWriteDeadline(time.Now().Add(hubWriteTimeout))
-		if _, err := conn.Write(frame); err != nil {
+		err := ctx.Err()
+		if err == nil {
+			conn.SetWriteDeadline(time.Now().Add(hubWriteTimeout))
+			_, err = conn.Write(frame)
+		}
+		if err != nil {
 			abort(conn)
+			h.carry, h.carriedAt = frame, time.Now()
 			return false
 		}
 		h.owed.owe(time.Now())
 		return true
 	}
-	send := func(item queued) bool {
-		if time.Since(item.at) > hubFrameMaxAge {
-			return true
-		}
-		if ctx.Err() == nil && write(item.frame) {
-			return true
-		}
-		h.carry = &item
-		return false
-	}
-	if !write(pingFrame()) {
-		return
-	}
-	if item := h.carry; item != nil {
+	if carried := h.carry; carried != nil {
 		h.carry = nil
-		if !send(*item) {
+		if time.Since(h.carriedAt) <= outbox.MaxDataAge && !write(carried) {
 			return
 		}
 	}
 	for {
-		var ok bool
-		select {
-		case item := <-h.outbox:
-			ok = send(item)
-		case <-ping.C:
-			ok = write(pingFrame())
-		case <-probe:
-			ok = write(pingFrame())
-		case <-ctx.Done():
-			return
+		frame, waiting := h.out.Next(time.Now())
+		if !waiting {
+			select {
+			case <-h.out.Ready():
+				continue
+			case <-ctx.Done():
+				return
+			}
 		}
-		if !ok {
+		if !write(frame) {
 			return
 		}
 	}
