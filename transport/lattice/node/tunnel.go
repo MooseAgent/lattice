@@ -14,8 +14,11 @@ import (
 )
 
 const (
-	tunnelIdle   = time.Minute
-	directPacket = 1400
+	tunnelIdle = time.Minute
+	// smallest QUIC packet whose datagram holds a 1280 byte IP packet, the
+	// default mesh MTU. needs a path MTU of 1348 (IPv4) or 1368 (IPv6);
+	// discovery raises it from there.
+	directPacket = 1320
 )
 
 // tunnel: QUIC connection on a direct path.
