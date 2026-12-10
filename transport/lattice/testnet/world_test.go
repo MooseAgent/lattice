@@ -4,6 +4,7 @@ package testnet
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -142,6 +143,17 @@ func (w *world) sh(args ...string) {
 	if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
 		w.t.Fatalf("%v: %v: %s", args, err, out)
 	}
+}
+
+// clients that start before the hub listens would spend a second in backoff
+func (w *world) awaitStarted(name string) {
+	w.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if log, _ := os.ReadFile(filepath.Join(w.dir, name+".log")); bytes.Contains(log, []byte("sing-box started")) {
+			return
+		}
+	}
+	w.t.Fatalf("%s did not start", name)
 }
 
 func (w *world) nft(ns, script string) {
@@ -344,6 +356,7 @@ func newWorld(t *testing.T, aNets []network, bNet network) *world {
 		},
 	})
 	w.spawn("hub", "hub", nil, nil, nil, box, "run", "-c", filepath.Join(w.dir, "hub.json"))
+	w.awaitStarted("hub")
 	w.spawn("b", "client-b", nil, nil, nil, box, "run", "-c", filepath.Join(w.dir, "b.json"))
 	w.spawn("a", "client-a", nil, nil, nil, box, "run", "-c", filepath.Join(w.dir, "a.json"))
 	w.start = time.Now()
