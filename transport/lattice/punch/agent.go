@@ -88,6 +88,8 @@ type direct struct {
 	trustUntil    time.Time
 	nextHeartbeat time.Time
 	lastUpgrade   time.Time
+	// doubted: any other path that answers wins
+	doubted bool
 }
 
 func (*idle) isPeerState()     {}
@@ -350,8 +352,8 @@ func (a *Agent) Adopt(peerID uint32, socket SocketID, addr netip.AddrPort, rtt t
 	a.report(p)
 }
 
-// Distrust shortens trust in the current path after a hint that it may be dead,
-// and probes it at once. Fresh proof restores full trust.
+// Distrust follows a hint that the path may be dead: trust runs out soon
+// unless the path answers, and any candidate that answers first takes over.
 func (a *Agent) Distrust(peerID uint32, now time.Time) {
 	p, ok := a.peers[peerID]
 	if !ok {
@@ -361,10 +363,12 @@ func (a *Agent) Distrust(peerID uint32, now time.Time) {
 	if !ok {
 		return
 	}
+	s.doubted = true
 	if until := now.Add(max(a.config.DistrustMin, 4*s.path.rtt)); until.Before(s.trustUntil) {
 		s.trustUntil = until
 	}
 	a.queue.push(queued{peer: p.id, socket: s.path.socket, to: s.path.addr, stage: s.stage}, true)
+	a.pingCandidates(p, now, false)
 }
 
 func (a *Agent) Path(peerID uint32) (Path, Stage) {
@@ -497,7 +501,7 @@ func (a *Agent) handlePong(p *peer, socket SocketID, src netip.AddrPort, m Messa
 		switch {
 		case q.socket == s.path.socket && q.addr == s.path.addr:
 			s.path.rtt = q.rtt
-		case betterPath(q, s.path):
+		case s.doubted || betterPath(q, s.path):
 			if s.path.socket != MainSocket && s.path.socket != socket {
 				a.out.CloseSocket(s.path.socket)
 			}
@@ -505,7 +509,7 @@ func (a *Agent) handlePong(p *peer, socket SocketID, src netip.AddrPort, m Messa
 		default:
 			return
 		}
-		s.trustUntil = now.Add(a.config.TrustDuration)
+		s.trustUntil, s.doubted = now.Add(a.config.TrustDuration), false
 	case *punching:
 		a.stopSpray(p, s, socket)
 		a.becomeDirect(p, q, sp.stage, now)
