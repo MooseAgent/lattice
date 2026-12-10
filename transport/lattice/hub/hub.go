@@ -78,7 +78,7 @@ func (h *Hub) Close() {
 
 func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 	defer conn.Close()
-	reader := bufio.NewReader(conn)
+	reader := bufio.NewReaderSize(conn, wire.ReadBuffer)
 	conn.SetReadDeadline(time.Now().Add(helloTimeout))
 	first, err := wire.ReadFrame(reader)
 	if err != nil {
@@ -197,9 +197,9 @@ func (h *Hub) broadcastEndpointsLocked(from wire.ID, body []byte) {
 
 func (h *Hub) writeLoop(s *session) {
 	defer s.close()
+	var batch []byte
 	for {
-		frame, waiting := s.out.Next(time.Now())
-		if !waiting {
+		if batch = s.out.Take(batch[:0], time.Now()); len(batch) == 0 {
 			select {
 			case <-s.out.Ready():
 				continue
@@ -208,7 +208,7 @@ func (h *Hub) writeLoop(s *session) {
 			}
 		}
 		s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-		if _, err := s.conn.Write(frame); err != nil {
+		if _, err := s.conn.Write(batch); err != nil {
 			return
 		}
 	}
@@ -224,7 +224,7 @@ func (h *Hub) peerSession(from *session, to wire.ID) *session {
 }
 
 func (h *Hub) forward(from *session, frame wire.Frame, now time.Time) {
-	to, payload, err := wire.SplitAddressed(frame.Body)
+	to, _, err := wire.SplitAddressed(frame.Body)
 	if err != nil {
 		return
 	}
@@ -232,10 +232,10 @@ func (h *Hub) forward(from *session, frame wire.Frame, now time.Time) {
 	if target == nil {
 		return
 	}
-	forwarded := wire.AppendFrame(nil, frame.Type, from.id[:], payload)
+	copy(frame.Body, from.id[:])
 	if frame.Type == wire.FrameSignal {
-		target.out.Signal(forwarded, now)
+		target.out.Signal(frame.Raw, now)
 	} else {
-		target.out.Data(forwarded, now)
+		target.out.Data(frame.Raw, now)
 	}
 }

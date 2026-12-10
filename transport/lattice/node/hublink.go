@@ -56,9 +56,6 @@ type hubLink struct {
 	owed   debt
 	rtt    atomic.Int64
 	rttVar atomic.Int64
-	// frame a dead writer took but did not send. sessions run one at a time.
-	carry     []byte
-	carriedAt time.Time
 }
 
 func newHubLink(node *Node, handler hubHandler, dial func(context.Context) (net.Conn, error)) *hubLink {
@@ -199,7 +196,7 @@ func (h *hubLink) session(ctx context.Context, conn net.Conn) (successor net.Con
 }
 
 func (h *hubLink) readLoop(conn net.Conn) error {
-	reader := bufio.NewReader(conn)
+	reader := bufio.NewReaderSize(conn, wire.ReadBuffer)
 	for {
 		conn.SetReadDeadline(time.Now().Add(hubReadTimeout))
 		frame, err := wire.ReadFrame(reader)
@@ -238,29 +235,10 @@ func (h *hubLink) readLoop(conn net.Conn) error {
 }
 
 func (h *hubLink) writeLoop(ctx context.Context, conn net.Conn) {
-	write := func(frame []byte) bool {
-		err := ctx.Err()
-		if err == nil {
-			conn.SetWriteDeadline(time.Now().Add(hubWriteTimeout))
-			_, err = conn.Write(frame)
-		}
-		if err != nil {
-			abort(conn)
-			h.carry, h.carriedAt = frame, time.Now()
-			return false
-		}
-		h.owed.owe(time.Now())
-		return true
-	}
-	if carried := h.carry; carried != nil {
-		h.carry = nil
-		if time.Since(h.carriedAt) <= outbox.MaxDataAge && !write(carried) {
-			return
-		}
-	}
+	var batch []byte
 	for {
-		frame, waiting := h.out.Next(time.Now())
-		if !waiting {
+		now := time.Now()
+		if batch = h.out.Take(batch[:0], now); len(batch) == 0 {
 			select {
 			case <-h.out.Ready():
 				continue
@@ -268,8 +246,16 @@ func (h *hubLink) writeLoop(ctx context.Context, conn net.Conn) {
 				return
 			}
 		}
-		if !write(frame) {
+		err := ctx.Err()
+		if err == nil {
+			conn.SetWriteDeadline(now.Add(hubWriteTimeout))
+			_, err = conn.Write(batch)
+		}
+		if err != nil {
+			abort(conn)
+			h.out.Return(batch, now)
 			return
 		}
+		h.owed.owe(now)
 	}
 }

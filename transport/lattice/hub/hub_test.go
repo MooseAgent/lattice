@@ -237,8 +237,10 @@ func TestHubControlPassesRelayedData(t *testing.T) {
 	ca, _ := f.connect(a)
 	cb, _ := f.connect(b)
 
-	for range 4 * outbox.MaxData {
-		ca.send(wire.FrameRelay, b[:], []byte("packet"))
+	const flood = 200
+	packet := make([]byte, 1000)
+	for range flood {
+		ca.send(wire.FrameRelay, b[:], packet)
 	}
 	ca.send(wire.FrameSignal, b[:], []byte("signal"))
 	ca.send(wire.FrameEndpoints, []byte(`{"old":1}`))
@@ -248,10 +250,13 @@ func TestHubControlPassesRelayedData(t *testing.T) {
 		t.Fatalf("got frame %d, want pong", pong.Type)
 	}
 
-	frame := cb.read()
-	if frame.Type == wire.FrameRelay {
-		// the one frame the writer already held when b stopped reading
-		frame = cb.read()
+	// the batch the writer already held when b stopped reading comes first
+	frame, relayed := cb.read(), 0
+	for ; frame.Type == wire.FrameRelay; frame = cb.read() {
+		relayed++
+	}
+	if relayed*len(packet) > outbox.Batch+len(packet) {
+		t.Fatalf("%d relayed frames passed before control, more than one batch", relayed)
 	}
 	if _, body, _ := wire.SplitAddressed(frame.Body); frame.Type != wire.FrameEndpoints || string(body) != `{"new":1}` {
 		t.Fatalf("got frame %d %q, want the newest endpoints", frame.Type, body)
@@ -259,7 +264,6 @@ func TestHubControlPassesRelayedData(t *testing.T) {
 	if frame = cb.read(); frame.Type != wire.FrameSignal {
 		t.Fatalf("got frame %d, want the signal", frame.Type)
 	}
-	relayed := 0
 	for {
 		cb.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 		frame, err := wire.ReadFrame(cb.reader)
@@ -271,7 +275,7 @@ func TestHubControlPassesRelayedData(t *testing.T) {
 		}
 		relayed++
 	}
-	if relayed != outbox.MaxData {
-		t.Fatalf("%d relayed frames kept, want %d", relayed, outbox.MaxData)
+	if relayed != flood {
+		t.Fatalf("%d of %d relayed frames arrived", relayed, flood)
 	}
 }
