@@ -7,16 +7,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-box/transport/lattice/queue"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 )
 
 const (
-	MaxSignals = 32
-	MaxData    = 128
+	MaxSignalBytes = 64 << 10
+	// room for a burst at several Gbit/s; CoDel keeps the queue far below it
+	MaxDataBytes = 8 << 20
 	// a relayed packet this late is better lost
 	MaxDataAge = time.Second
 	// a punch attempt lasts this long; its signal is of use until then
 	MaxSignalAge = 5 * time.Second
+	// frames written at once: fewer system calls, and a control frame still
+	// waits for no more than this
+	Batch = 16 << 10
 )
 
 // Slot names state of which only the newest frame matters: the netmap, or
@@ -26,26 +31,21 @@ type Slot struct {
 	Peer wire.ID
 }
 
-type timed struct {
-	frame []byte
-	at    time.Time
-}
-
 type Outbox struct {
 	access sync.Mutex
 	state  map[Slot][]byte
 	// slots with a frame waiting, oldest first
 	dirty   []Slot
-	signals fifo
-	data    fifo
+	signals queue.FIFO
+	data    queue.CoDel
 	ready   chan struct{}
 }
 
 func New() *Outbox {
 	return &Outbox{
 		state:   make(map[Slot][]byte),
-		signals: fifo{limit: MaxSignals, maxAge: MaxSignalAge},
-		data:    fifo{limit: MaxData, maxAge: MaxDataAge},
+		signals: queue.FIFO{MaxBytes: MaxSignalBytes, MaxAge: MaxSignalAge},
+		data:    queue.CoDel{FIFO: queue.FIFO{MaxBytes: MaxDataBytes, MaxAge: MaxDataAge}},
 		ready:   make(chan struct{}, 1),
 	}
 }
@@ -65,22 +65,43 @@ func (o *Outbox) State(slot Slot, frame []byte) {
 // retries what gets lost.
 func (o *Outbox) Signal(frame []byte, now time.Time) {
 	o.access.Lock()
-	o.signals.push(timed{frame, now})
+	o.signals.Push(queue.Packet{Data: frame, At: now})
 	o.access.Unlock()
 	o.wake()
 }
 
 func (o *Outbox) Data(frame []byte, now time.Time) {
 	o.access.Lock()
-	o.data.push(timed{frame, now})
+	o.data.Push(queue.Packet{Data: frame, At: now})
 	o.access.Unlock()
 	o.wake()
 }
 
-// Next returns the frame to send now: state, then signals, then data.
-func (o *Outbox) Next(now time.Time) ([]byte, bool) {
+// Take appends to buf the frames to write now, about a Batch of them: state,
+// then signals, then data.
+func (o *Outbox) Take(buf []byte, now time.Time) []byte {
 	o.access.Lock()
 	defer o.access.Unlock()
+	for len(buf) < Batch {
+		frame, ok := o.next(now)
+		if !ok {
+			break
+		}
+		buf = append(buf, frame...)
+	}
+	return buf
+}
+
+// Return puts back a batch whose write failed. It leaves first among data on
+// the next connection, if still fresh then.
+func (o *Outbox) Return(batch []byte, taken time.Time) {
+	o.access.Lock()
+	o.data.PushFront(queue.Packet{Data: batch, At: taken})
+	o.access.Unlock()
+	o.wake()
+}
+
+func (o *Outbox) next(now time.Time) ([]byte, bool) {
 	if len(o.dirty) > 0 {
 		slot := o.dirty[0]
 		o.dirty = o.dirty[1:]
@@ -88,10 +109,10 @@ func (o *Outbox) Next(now time.Time) ([]byte, bool) {
 		delete(o.state, slot)
 		return frame, true
 	}
-	if frame, ok := o.signals.pop(now); ok {
-		return frame, true
+	if signal, ok := o.signals.Pop(now); ok {
+		return signal.Data, true
 	}
-	return o.data.pop(now)
+	return o.data.Pop(now)
 }
 
 // Ready fires when a frame may be waiting.
@@ -102,29 +123,4 @@ func (o *Outbox) wake() {
 	case o.ready <- struct{}{}:
 	default:
 	}
-}
-
-// fifo drops its oldest entry when full, and entries past maxAge when read.
-type fifo struct {
-	limit   int
-	maxAge  time.Duration
-	entries []timed
-}
-
-func (f *fifo) push(entry timed) {
-	if len(f.entries) == f.limit {
-		f.entries = f.entries[1:]
-	}
-	f.entries = append(f.entries, entry)
-}
-
-func (f *fifo) pop(now time.Time) ([]byte, bool) {
-	for len(f.entries) > 0 {
-		entry := f.entries[0]
-		f.entries = f.entries[1:]
-		if now.Sub(entry.at) <= f.maxAge {
-			return entry.frame, true
-		}
-	}
-	return nil, false
 }

@@ -131,18 +131,13 @@ func TestHubControlPassesQueuedData(t *testing.T) {
 	conn.Close()
 	var peer wire.ID
 	now := time.Now()
-	for range 4 * outbox.MaxData {
+	for range 500 {
 		h.sendRelay(peer, relayTo(1), now)
 	}
 	h.sendSignal(peer, []byte("signal"))
 	h.sendEndpoints([]byte("endpoints"))
 	h.reset()
-	first := receive(t, f.frames, 2*time.Second).Type
-	if first == wire.FrameRelay {
-		// the one frame the old connection's writer had already taken
-		first = receive(t, f.frames, time.Second).Type
-	}
-	require.Equal(t, wire.FrameEndpoints, first)
+	require.Equal(t, wire.FrameEndpoints, receive(t, f.frames, 2*time.Second).Type)
 	require.Equal(t, wire.FrameSignal, receive(t, f.frames, time.Second).Type)
 	require.Equal(t, wire.FrameRelay, receive(t, f.frames, time.Second).Type)
 }

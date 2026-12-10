@@ -11,7 +11,7 @@ import (
 
 func drain(o *Outbox, now time.Time) (frames []string) {
 	for {
-		frame, ok := o.Next(now)
+		frame, ok := o.next(now)
 		if !ok {
 			return frames
 		}
@@ -44,26 +44,13 @@ func TestDataFloodCannotDisplaceControl(t *testing.T) {
 	o, now := New(), time.Now()
 	o.State(Slot{Type: wire.FrameNetmap}, []byte("netmap"))
 	o.Signal([]byte("signal"), now)
-	for range 10 * MaxData {
-		o.Data([]byte("data"), now)
+	packet := make([]byte, 1300)
+	for range 2 * MaxDataBytes / len(packet) {
+		o.Data(packet, now)
 	}
 	frames := drain(o, now)
 	require.Equal(t, []string{"netmap", "signal"}, frames[:2])
-	require.Len(t, frames, 2+MaxData)
-}
-
-func TestFullQueuesDropTheOldest(t *testing.T) {
-	o, now := New(), time.Now()
-	for i := range MaxData + 3 {
-		o.Data([]byte{byte(i)}, now)
-	}
-	first, _ := o.Next(now)
-	require.Equal(t, []byte{3}, first)
-	for i := range MaxSignals + 1 {
-		o.Signal([]byte{byte(i)}, now)
-	}
-	first, _ = o.Next(now)
-	require.Equal(t, []byte{1}, first)
+	require.Equal(t, MaxDataBytes/len(packet), len(frames)-2)
 }
 
 func TestStaleFramesAreSkippedStateIsNot(t *testing.T) {
@@ -77,6 +64,25 @@ func TestStaleFramesAreSkippedStateIsNot(t *testing.T) {
 
 	o.Signal([]byte("old signal"), now)
 	require.Empty(t, drain(o, now.Add(MaxSignalAge+time.Millisecond)))
+}
+
+func TestTakeBatchesInPriorityOrder(t *testing.T) {
+	o, now := New(), time.Now()
+	packet := make([]byte, 1000)
+	for range 100 {
+		o.Data(packet, now)
+	}
+	o.State(Slot{Type: wire.FrameNetmap}, []byte("netmap"))
+	batch := o.Take(nil, now)
+	require.Equal(t, "netmap", string(batch[:6]))
+	require.GreaterOrEqual(t, len(batch), Batch)
+	require.Less(t, len(batch), Batch+len(packet))
+	rest := 0
+	for len(batch) > 0 {
+		rest += len(batch)
+		batch = o.Take(batch[:0], now)
+	}
+	require.Equal(t, 6+100*len(packet), rest)
 }
 
 func TestReadyFiresOncePerBurst(t *testing.T) {
