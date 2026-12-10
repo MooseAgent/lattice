@@ -19,7 +19,7 @@ import (
 )
 
 type Handler interface {
-	// packets are only valid during the call
+	// packets are only valid during the call, which may wait for the stack
 	DeliverPackets(packets [][]byte)
 	SelfUpdated(self wire.Node)
 }
@@ -55,6 +55,7 @@ type Node struct {
 	handler   Handler
 	exit      string
 	flows     *flowTable
+	inbox     *inbox
 	hub       *hubLink
 	byID      atomic.Pointer[map[wire.ID]*peer]
 
@@ -99,6 +100,7 @@ func New(options Options) (*Node, error) {
 		handler: options.Handler,
 		exit:    options.ExitNode,
 		flows:   newFlowTable(),
+		inbox:   newInbox(),
 		peers:   make(map[wire.ID]*peer),
 	}
 	n.serverTLS = baseTLS(cert, func(key ed25519.PublicKey) error {
@@ -137,6 +139,7 @@ func (n *Node) Start() error {
 	}
 	n.goroutine(func() { n.hub.run(n.ctx) })
 	n.goroutine(n.sweepLoop)
+	n.goroutine(n.deliverLoop)
 	if n.punch != nil {
 		n.goroutine(n.watchLoop)
 	}
