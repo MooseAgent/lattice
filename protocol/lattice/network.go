@@ -11,7 +11,10 @@ import (
 
 // sing-box reports a new default interface about a second after the change,
 // and closes every tracked connection when it does.
-const interfaceSettle = 2 * time.Second
+const (
+	interfaceSettle  = 2 * time.Second
+	unknownInterface = -1
+)
 
 // followsRoutes: no socket is pinned to an interface, so the routing table alone
 // decides where they go and a change shows at once as a new source address.

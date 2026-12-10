@@ -314,12 +314,14 @@ func (e *ClientEndpoint) WritePackets(packets [][]byte) error {
 }
 
 func (e *ClientEndpoint) InterfaceUpdated(ctx context.Context) {
-	switch {
-	case !e.early:
+	if !e.early {
 		e.node.Rebind()
-	case e.defaultInterface.Swap(e.interfaceIndex()) != e.interfaceIndex():
+		return
+	}
+	index := e.interfaceIndex()
+	if last := e.defaultInterface.Swap(index); last != index && last != unknownInterface {
 		e.node.RebindUnlessRecent(interfaceSettle)
-	default:
+	} else {
 		// same interface: the node's own checks decide
 		go e.node.NetworkChanged()
 	}
@@ -331,7 +333,7 @@ func (e *ClientEndpoint) interfaceIndex() int64 {
 			return int64(defaultInterface.Index)
 		}
 	}
-	return -1
+	return unknownInterface
 }
 
 func (e *ClientEndpoint) waitReady(ctx context.Context) error {
