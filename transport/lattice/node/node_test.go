@@ -111,6 +111,9 @@ type mesh struct {
 	ids    map[string]wire.ID
 }
 
+// natShift moves the mapped port every STUN server reports, as a new NAT would.
+var natShift atomic.Int32
+
 func startSTUN(t testing.TB) netip.AddrPort {
 	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -125,7 +128,9 @@ func startSTUN(t testing.TB) netip.AddrPort {
 				return
 			}
 			if tx, err := stun.ParseBindingRequest(buffer[:n]); err == nil {
-				conn.WriteTo(stun.Response(tx, addr.(*net.UDPAddr).AddrPort()), addr)
+				seen := addr.(*net.UDPAddr).AddrPort()
+				mapped := netip.AddrPortFrom(seen.Addr(), seen.Port()+uint16(natShift.Load()))
+				conn.WriteTo(stun.Response(tx, mapped), addr)
 			}
 		}
 	}()
@@ -322,6 +327,38 @@ func TestRebindWithoutHub(t *testing.T) {
 		defer server.punch.access.Unlock()
 		return server.punch.remotes[m.ids["laptop"].Short()].Epoch == epoch
 	})
+}
+
+// same interface, same local address, but STUN reports a new mapping: the
+// node moved behind another NAT and must start over with fresh sockets.
+func TestNewMappingRebinds(t *testing.T) {
+	m := newMesh(t, map[string]hub.Client{
+		"laptop": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
+		"server": {Address: host("100.100.0.2/32"), Tags: []string{"machine"}},
+	}, []hub.Rule{{From: []string{"human"}, To: []string{"machine"}}})
+	server, _ := m.join("server", true, "")
+	waitFor(t, "server in mesh", server.Ready)
+	laptop, _ := m.join("laptop", true, "")
+	epoch := func() uint64 {
+		laptop.punch.access.Lock()
+		defer laptop.punch.access.Unlock()
+		return laptop.punch.epoch
+	}
+	waitFor(t, "direct tunnel", func() bool {
+		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
+		p := laptop.peerByID(m.ids["server"])
+		return p != nil && p.direct.Load() != nil
+	})
+	before := epoch()
+	laptop.punch.refreshNow()
+	time.Sleep(300 * time.Millisecond)
+	if epoch() != before {
+		t.Fatal("rebound although the mapping did not change")
+	}
+	natShift.Store(7)
+	t.Cleanup(func() { natShift.Store(0) })
+	laptop.punch.refreshNow()
+	waitFor(t, "laptop to rebind", func() bool { return epoch() > before })
 }
 
 func TestOversizedPacketGoesByRelay(t *testing.T) {

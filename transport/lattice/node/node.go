@@ -315,6 +315,8 @@ func (n *Node) hubEndpoints(from wire.ID, body []byte) {
 func (n *Node) hubConnected() {
 	if n.punch != nil {
 		n.punch.report(true)
+		// a lost hub connection may mean a new NAT: ask STUN
+		n.punch.refreshNow()
 	}
 }
 
