@@ -73,23 +73,26 @@ func (pu *puncher) endpoints(from wire.ID, body []byte, inTunnel bool) {
 	}
 }
 
-// inTunnel proves the path, whatever the epoch says.
+// An epoch names one generation of the peer's sockets. A report that came
+// through the tunnel proves the tunnel runs on that generation. A newer epoch
+// from the hub alone means the peer moved and has not redialed us yet.
 func (pu *puncher) setRemoteLocked(short uint32, e wire.Endpoints, inTunnel bool) {
 	last := pu.remotes[short]
-	switch {
-	case e.Epoch == 0:
+	if e.Epoch == 0 {
 		e.Epoch = last.Epoch
-	case e.Epoch < last.Epoch:
+	} else if e.Epoch < last.Epoch {
 		return
-	case e.Epoch > last.Epoch && last.Epoch != 0 && !inTunnel:
-		// peer replaced its sockets. path likely dead, unless it already redialed us
+	}
+	pu.remotes[short] = e
+	pu.agent.SetRemote(short, e.Candidates, e.Profile)
+	if inTunnel {
+		pu.proven[short] = e.Epoch
+	} else if e.Epoch > pu.proven[short] {
 		pu.agent.Distrust(short, time.Now())
 		if p := pu.byShort[short]; p != nil {
 			p.doubt()
 		}
 	}
-	pu.remotes[short] = e
-	pu.agent.SetRemote(short, e.Candidates, e.Profile)
 }
 
 func (p *peer) tell(endpoints []byte) {

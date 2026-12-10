@@ -47,6 +47,7 @@ type puncher struct {
 	stunServers []string
 	stunPending map[stun.TxID]stunRequest
 	remotes     map[uint32]wire.Endpoints
+	proven      map[uint32]uint64
 	epoch       uint64
 	mapped      bool
 	stale       bool
@@ -78,6 +79,7 @@ func newPuncher(n *Node, options Options) (*puncher, error) {
 		byShort:     make(map[uint32]*peer),
 		stunPending: make(map[stun.TxID]stunRequest),
 		remotes:     make(map[uint32]wire.Endpoints),
+		proven:      make(map[uint32]uint64),
 	}
 	if pu.localAddrs == nil {
 		pu.localAddrs = interfaceAddrs
@@ -317,6 +319,7 @@ func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 	if !pu.closed {
 		for _, p := range removed {
 			delete(pu.remotes, p.id.Short())
+			delete(pu.proven, p.id.Short())
 			pu.agent.RemovePeer(p.id.Short())
 		}
 	}
