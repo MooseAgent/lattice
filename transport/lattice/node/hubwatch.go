@@ -12,6 +12,7 @@ import (
 const (
 	hubSilenceMin   = time.Second
 	hubStandbyMin   = 400 * time.Millisecond
+	hubProbeMin     = 100 * time.Millisecond
 	hubWatchdogTick = 100 * time.Millisecond
 )
 
@@ -93,9 +94,15 @@ func (s *standby) end() net.Conn {
 // prepare connects again. If the old connection is still silent by then, the
 // new one sends the hello and takes over.
 func (h *hubLink) prepare(ctx context.Context, s *standby, old net.Conn, owing int64) {
+	probed := time.Now()
 	conn, err := h.open(ctx)
 	if err != nil {
 		return
+	}
+	// on a fast path the dial beats the pong: give the ping its time
+	select {
+	case <-time.After(time.Until(probed.Add(max(hubProbeMin, h.rto())))):
+	case <-ctx.Done():
 	}
 	s.access.Lock()
 	_, still := h.owed.age(time.Now())

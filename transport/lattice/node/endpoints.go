@@ -7,12 +7,14 @@ import (
 	"slices"
 	"time"
 
+	"github.com/sagernet/sing-box/transport/lattice/punch"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 )
 
 const (
-	reportDelay    = 200 * time.Millisecond
-	controlTimeout = 5 * time.Second
+	reportDelay      = 200 * time.Millisecond
+	reportDelayFirst = 10 * time.Millisecond
+	controlTimeout   = 5 * time.Second
 )
 
 // reportSoonLocked coalesces local endpoint changes into one hub update.
@@ -21,7 +23,12 @@ func (pu *puncher) reportSoonLocked() {
 		return
 	}
 	pu.reportPending = true
-	time.AfterFunc(reportDelay, func() { pu.report(false) })
+	delay := reportDelay
+	if !slices.ContainsFunc(pu.reported.Candidates, func(c punch.Candidate) bool { return c.Kind == punch.KindReflexive }) {
+		// peers cannot punch before they know our public address
+		delay = reportDelayFirst
+	}
+	time.AfterFunc(delay, func() { pu.report(false) })
 }
 
 // report: candidates, NAT profile and epoch go to the hub, which caches them,
