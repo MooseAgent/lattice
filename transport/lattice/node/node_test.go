@@ -317,7 +317,7 @@ func TestOnlyTheNewestPacketMovesTheTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out.send(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "newer"), time.Now())
+	out.send([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "newer")}, time.Now())
 	elsewhere, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

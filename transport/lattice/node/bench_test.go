@@ -1,6 +1,7 @@
 package node
 
 import (
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -31,9 +32,10 @@ func benchmarkPath(b *testing.B, direct bool) {
 	waitFor(b, "server in mesh", server.Ready)
 	laptop, _ := m.join("laptop", direct, "")
 	packet := udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), strings.Repeat("x", 1200))
-	batch := [][]byte{packet}
+	// the stack hands over a few dozen packets at a time under load
+	batch := slices.Repeat([][]byte{packet}, 32)
 	waitFor(b, "path", func() bool {
-		laptop.WritePackets(batch)
+		laptop.WritePackets(batch[:1])
 		p := laptop.peerByID(m.ids["server"])
 		return sink.packets.Load() > 0 && p != nil && (p.direct.Load() != nil) == direct
 	})
@@ -43,10 +45,10 @@ func benchmarkPath(b *testing.B, direct bool) {
 	b.ResetTimer()
 	sent := 0
 	for int(sink.packets.Load()-start) < b.N {
-		// pace on delivery: the tunnel drops what it cannot queue
-		if sent-int(sink.packets.Load()-start) < 64 {
+		// pace on delivery: a queue that overflows drops
+		if sent-int(sink.packets.Load()-start) < 4*len(batch) {
 			laptop.WritePackets(batch)
-			sent++
+			sent += len(batch)
 		}
 	}
 	b.StopTimer()

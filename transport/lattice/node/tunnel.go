@@ -2,7 +2,6 @@ package node
 
 import (
 	"maps"
-	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -13,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/transport/lattice/session"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/tailscale/net/batching"
 )
 
 const (
@@ -34,17 +34,6 @@ const (
 
 // the default mesh MTU goes direct
 var _ [maxDirectIP - 1280]struct{}
-
-// via: where a tunnel sends, and expects to hear from.
-type via struct {
-	socket *socket
-	addr   netip.AddrPort
-	udp    *net.UDPAddr
-}
-
-func newVia(s *socket, addr netip.AddrPort) *via {
-	return &via{socket: s, addr: addr, udp: net.UDPAddrFromAddrPort(addr)}
-}
 
 // tunnel: a session on a direct path, and the QUIC connection that agreed
 // it. The connection carries control only: keepalive, endpoint reports, the
@@ -97,21 +86,41 @@ func (t *tunnel) replaces(old *tunnel) bool {
 	return t.dialer.Compare(old.dialer) < 0
 }
 
-var datagrams = sync.Pool{New: func() any { return new([directPacket]byte) }}
+// sealing: room to seal one write's worth of packets side by side.
+type sealing struct {
+	slab      [batching.MaximumWriteBatchSize * directPacket]byte
+	datagrams [][]byte
+}
 
-// send seals one IP packet onto the path. An empty one only says we are here.
-func (t *tunnel) send(packet []byte, now time.Time) bool {
-	buffer := datagrams.Get().(*[directPacket]byte)
-	defer datagrams.Put(buffer)
-	datagram, err := t.session.Seal(buffer[:0], packet)
-	if err != nil {
-		return false
-	}
+var sealings = sync.Pool{New: func() any { return new(sealing) }}
+
+// send seals IP packets, none over maxDirectIP, and writes them to the path
+// together.
+func (t *tunnel) send(packets [][]byte, now time.Time) bool {
+	room := sealings.Get().(*sealing)
+	defer sealings.Put(room)
 	v := t.via.Load()
 	t.sent.set(now)
-	_, err = v.socket.conn.WriteTo(datagram, v.udp)
-	return err == nil
+	for len(packets) > 0 {
+		n := min(len(packets), batching.MaximumWriteBatchSize)
+		room.datagrams = room.datagrams[:0]
+		for i, packet := range packets[:n] {
+			datagram, err := t.session.Seal(room.slab[i*directPacket:i*directPacket:(i+1)*directPacket], packet)
+			if err != nil {
+				return false
+			}
+			room.datagrams = append(room.datagrams, datagram)
+		}
+		if v.socket.write(room.datagrams, v) != nil {
+			return false
+		}
+		packets = packets[n:]
+	}
+	return true
 }
+
+// an empty packet: says only that we are here
+var hail = [][]byte{nil}
 
 func (t *tunnel) strand(until time.Time) { t.stranded.CompareAndSwap(0, until.UnixNano()) }
 
@@ -134,6 +143,8 @@ func quicConfig() *quic.Config {
 		KeepAlivePeriod:      tunnelIdle / 3,
 		HandshakeIdleTimeout: dialTimeout / 2,
 		InitialPacketSize:    directPacket,
+		// control needs no larger packets
+		DisablePathMTUDiscovery: true,
 	}
 }
 
@@ -190,7 +201,7 @@ func (n *Node) linger(t *tunnel) {
 }
 
 // open takes a data packet off a direct socket, on that socket's reader.
-func (n *Node) open(s *socket, src netip.AddrPort, index uint32, datagram []byte) {
+func (n *Node) open(s *socket, src netip.AddrPort, index uint32, datagram []byte, now time.Time) {
 	t := n.tunnels.get(index)
 	if t == nil {
 		return
@@ -202,7 +213,6 @@ func (n *Node) open(s *socket, src netip.AddrPort, index uint32, datagram []byte
 		return
 	}
 	buffer.Extend(len(packet))
-	now := time.Now()
 	p := t.peer
 	if p.direct.Load() == t {
 		if v := t.via.Load(); newest && (v.socket != s || v.addr != src) {
@@ -222,7 +232,7 @@ func (n *Node) open(s *socket, src netip.AddrPort, index uint32, datagram []byte
 	}
 	p.touch(now)
 	if t.sent.due(now, heardDelay) {
-		t.send(nil, now)
+		t.send(hail, now)
 	}
 	n.receive(p, buffer, now)
 }

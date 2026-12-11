@@ -10,29 +10,49 @@ import (
 
 const maxEarlyPackets = 256
 
-// WritePackets takes IP packets from the local stack.
+// WritePackets takes IP packets from the local stack. Packets in a row for
+// one peer go out together.
 func (n *Node) WritePackets(packets [][]byte) {
 	if !n.fastStart && !n.mapped.Load() && n.queueEarly(packets) {
 		return
 	}
 	now := time.Now()
 	routes := n.routes.Load()
-	for _, packet := range packets {
-		flow, ok := parseFlow(packet)
-		if !ok {
+	var (
+		to    *peer
+		start int
+	)
+	for i, packet := range packets {
+		p := n.route(routes, packet, now)
+		if p == to {
 			continue
 		}
-		p := routes.lookup(flow.dst.Addr())
-		if p == nil {
-			continue
+		if to != nil {
+			to.send(packets[start:i], now)
 		}
-		if p.info.Load().Dial {
-			n.flows.open(flow, p.id, now)
-		} else if !n.flows.replyTo(flow, p.id, now) {
-			continue
-		}
-		p.send(packet, now)
+		to, start = p, i
 	}
+	if to != nil {
+		to.send(packets[start:], now)
+	}
+}
+
+// route names the peer an outbound packet goes to, if it may go at all.
+func (n *Node) route(routes *routeTable, packet []byte, now time.Time) *peer {
+	flow, ok := parseFlow(packet)
+	if !ok {
+		return nil
+	}
+	p := routes.lookup(flow.dst.Addr())
+	if p == nil {
+		return nil
+	}
+	if p.info.Load().Dial {
+		n.flows.open(flow, p.id, now)
+	} else if !n.flows.replyTo(flow, p.id, now) {
+		return nil
+	}
+	return p
 }
 
 // before the first netmap packets wait, so the device can be up at once.
