@@ -10,6 +10,7 @@ import (
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/sing-box/transport/lattice/punch"
+	"github.com/sagernet/sing-box/transport/lattice/session"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/tailscale/net/stun"
@@ -108,6 +109,12 @@ func (pu *puncher) rebuild() error {
 	old := pu.sockets
 	pu.sockets = make(map[punch.SocketID]*socket)
 	pu.nextSocket = 0
+	// before the sockets close: connections die with them, sessions do not
+	for _, p := range pu.byShort {
+		if t := p.direct.Load(); t != nil {
+			t.strand(time.Now().Add(strandedFor))
+		}
+	}
 	pu.access.Unlock()
 	// unlocked: close waits for QUIC's reader, which may wait for us in intercept
 	for _, s := range old {
@@ -139,7 +146,7 @@ func (pu *puncher) rebuild() error {
 	clear(pu.observed)
 	pu.reported, pu.reportBody = wire.Endpoints{}, nil
 	for _, p := range pu.byShort {
-		p.redial()
+		p.redial(main)
 	}
 	pu.scheduleLocked()
 	return nil
@@ -172,23 +179,20 @@ func (pu *puncher) openSocketLocked(port uint16) (*socket, error) {
 		Conn:              conn,
 		PacketInterceptor: func(b []byte, addr net.Addr, _ quic.PacketInfo) bool { return pu.intercept(s, b, addr) },
 	}
-	listener, err := s.transport.ListenEarly(n.serverTLS, quicConfig())
+	listener, err := s.transport.Listen(n.serverTLS, quicConfig())
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
-	n.accept(listener, id)
+	n.accept(listener, s)
 	pu.sockets[id] = s
 	return s, nil
 }
 
-func (pu *puncher) transport(id punch.SocketID) *quic.Transport {
+func (pu *puncher) socket(id punch.SocketID) *socket {
 	pu.access.Lock()
 	defer pu.access.Unlock()
-	if s, ok := pu.sockets[id]; ok {
-		return s.transport
-	}
-	return nil
+	return pu.sockets[id]
 }
 
 func addrPortOf(addr net.Addr) netip.AddrPort {
@@ -202,6 +206,10 @@ func addrPortOf(addr net.Addr) netip.AddrPort {
 // on QUIC's read goroutine, for every datagram on a direct socket.
 func (pu *puncher) intercept(s *socket, b []byte, addr net.Addr) bool {
 	id, src := s.id, addrPortOf(addr)
+	if index, ok := session.Index(b); ok {
+		pu.node.open(s, src, index, b)
+		return true
+	}
 	if stun.Is(b) {
 		pu.stunReply(id, src, b)
 		return true
@@ -353,6 +361,10 @@ func (pu *puncher) connect(p *peer, now time.Time) {
 	short := p.id.Short()
 	pu.agent.SetRelayRTT(short, 2*pu.node.hub.RTT())
 	pu.agent.Connect(short, now)
+	// a path without a tunnel, e.g. its connection died: dial again
+	if path, _ := pu.agent.Path(short); path.Valid() {
+		p.pathChanged(path)
+	}
 	pu.scheduleLocked()
 }
 
@@ -360,17 +372,19 @@ func (pu *puncher) heard(p *peer, t *tunnel, now time.Time) {
 	pu.access.Lock()
 	defer pu.access.Unlock()
 	if !pu.closed && pu.byShort[p.id.Short()] == p {
-		pu.agent.Heard(p.id.Short(), t.socket, t.addr, now)
+		v := t.via.Load()
+		pu.agent.Heard(p.id.Short(), v.socket.id, v.addr, now)
 	}
 }
 
 func (pu *puncher) adopt(p *peer, t *tunnel) {
 	pu.access.Lock()
 	defer pu.access.Unlock()
-	if pu.closed || pu.byShort[p.id.Short()] != p || pu.sockets[t.socket] == nil {
+	v := t.via.Load()
+	if pu.closed || pu.byShort[p.id.Short()] != p || pu.sockets[v.socket.id] != v.socket {
 		return
 	}
-	pu.agent.Adopt(p.id.Short(), t.socket, t.addr, t.conn.ConnectionStats().SmoothedRTT, time.Now())
+	pu.agent.Adopt(p.id.Short(), v.socket.id, v.addr, t.conn.ConnectionStats().SmoothedRTT, time.Now())
 	pu.scheduleLocked()
 }
 

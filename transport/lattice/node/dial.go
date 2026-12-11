@@ -6,7 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
-	"sync/atomic"
+	"net/netip"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -17,9 +17,6 @@ const (
 	dialTimeout   = 10 * time.Second
 	redialBackoff = 2 * time.Second
 	redialWindow  = 10 * time.Second
-
-	primeTries = 3
-	primeRetry = time.Second
 )
 
 type attempt struct {
@@ -53,15 +50,13 @@ func (p *peer) ensureDirect(path punch.Path, speculative bool) {
 
 func (p *peer) dial(ctx context.Context, a *attempt, speculative bool) {
 	n := p.node
-	var (
-		conn *quic.Conn
-		err  = net.ErrClosed
-	)
-	if transport := n.punch.transport(a.path.Socket); transport != nil {
-		conn, err = transport.DialEarly(ctx, net.UDPAddrFromAddrPort(a.path.Addr), n.clientTLS(p), quicConfig())
-	}
-	if err == nil {
-		err = p.prove(ctx, &tunnel{conn: conn, dialer: n.id, socket: a.path.Socket, addr: a.path.Addr})
+	err := net.ErrClosed
+	if s := n.punch.socket(a.path.Socket); s != nil {
+		var conn *quic.Conn
+		conn, err = s.transport.Dial(ctx, net.UDPAddrFromAddrPort(a.path.Addr), n.clientTLS(p), quicConfig())
+		if err == nil {
+			err = p.join(ctx, conn, s, a.path.Addr)
+		}
 	}
 	a.cancel()
 	p.access.Lock()
@@ -77,118 +72,70 @@ func (p *peer) dial(ctx context.Context, a *attempt, speculative bool) {
 	}
 }
 
-// prove holds a tunnel as unproven until its handshake completes, then installs it.
-func (p *peer) prove(ctx context.Context, t *tunnel) error {
-	slot := &p.unproven[0]
-	if t.dialer != p.node.id {
-		slot = &p.unproven[1]
-	}
-	p.access.Lock()
-	if p.closed {
-		p.access.Unlock()
-		t.close()
-		return net.ErrClosed
-	}
-	t.conn.SetCongestionControl(passthrough{})
-	old := slot.Swap(t)
-	p.access.Unlock()
-	if old != nil {
-		old.close()
-	}
-	p.node.goroutine(func() { p.receiveLoop(t) })
-	select {
-	case <-t.conn.HandshakeComplete():
-	case <-t.conn.Context().Done():
-	case <-ctx.Done():
-	}
-	if err := errors.Join(context.Cause(t.conn.Context()), ctx.Err()); err != nil {
-		p.drop(t)
+// join: our handshake is done, the peer's may not be. Its first stream says
+// that its end of the session is in place; only then is the tunnel used.
+func (p *peer) join(ctx context.Context, conn *quic.Conn, s *socket, addr netip.AddrPort) error {
+	n := p.node
+	t, err := n.newTunnel(p, conn, n.id, s, addr)
+	if err != nil {
+		conn.CloseWithError(0, "")
 		return err
 	}
-	p.install(t, slot)
+	stream, err := conn.AcceptUniStream(ctx)
+	if err != nil {
+		n.discard(t)
+		return err
+	}
+	p.readReport(stream)
+	p.install(t)
 	return nil
 }
 
-func (p *peer) install(t *tunnel, slot *atomic.Pointer[tunnel]) {
+func (p *peer) install(t *tunnel) {
+	n := p.node
 	p.access.Lock()
 	old := p.direct.Load()
-	if p.closed || !slot.CompareAndSwap(t, nil) || !t.replaces(old) {
+	if p.closed || !t.replaces(old) {
 		p.access.Unlock()
-		p.drop(t)
+		n.discard(t)
 		return
 	}
-	t.progress(t.conn.ConnectionStats())
 	p.direct.Store(t)
-	p.lastAddr, p.lastUp = t.addr, time.Now()
+	addr := t.via.Load().addr
+	p.lastAddr, p.lastUp = addr, time.Now()
 	p.access.Unlock()
 	p.owed.settle()
 	p.suspect.Store(false)
 	if old != nil {
-		old.close()
+		n.linger(old)
 	}
-	n := p.node
-	n.logger.Debug("direct tunnel to ", p.name(), " up via ", t.addr)
+	n.logger.Debug("direct tunnel to ", p.name(), " up via ", addr)
 	n.punch.adopt(p, t)
 	n.goroutine(func() { p.controlLoop(t) })
-	p.tell(n.punch.lastReport())
-	if t.dialer != n.id {
-		n.goroutine(func() { p.prime(t) })
+	if report := n.punch.lastReport(); t.dialer == n.id {
+		p.tell(report)
+	} else {
+		// even with nothing to report: the dialer waits for this stream
+		t.report(n, report)
 	}
 }
 
-// prime: peer dialed, so we hold no session ticket. fetch one with a spare
-// connection, to redial with 0-RTT after a move. peer may close it before the
-// ticket is out, hence retries.
-func (p *peer) prime(t *tunnel) {
-	n := p.node
-	config := n.clientTLS(p)
-	have := func() bool {
-		_, ok := config.ClientSessionCache.Get(config.ServerName)
-		return ok
-	}
+// redial: our sockets were replaced (under puncher lock). The session still
+// holds, so packets go on from the new socket at once, and one tells the
+// peer where we are now. A new handshake follows for a new connection.
+func (p *peer) redial(main *socket) {
 	p.access.Lock()
-	skip := have() || p.priming || p.closed
-	p.priming = p.priming || !skip
-	p.access.Unlock()
-	if skip {
-		return
+	if a := p.dialing; a != nil {
+		a.cancel()
+		p.dialing = nil
 	}
-	defer func() {
-		p.access.Lock()
-		p.priming = false
-		p.access.Unlock()
-	}()
-	for range primeTries {
-		transport := n.punch.transport(t.socket)
-		if transport == nil || p.direct.Load() != t {
-			return
-		}
-		ctx, cancel := context.WithTimeout(n.ctx, dialTimeout)
-		conn, err := transport.Dial(ctx, net.UDPAddrFromAddrPort(t.addr), config, quicConfig())
-		if err == nil {
-			<-conn.Context().Done()
-		}
-		cancel()
-		if have() {
-			return
-		}
-		select {
-		case <-time.After(primeRetry):
-		case <-n.ctx.Done():
-			return
-		}
-	}
-}
-
-// redial: our sockets were replaced (under puncher lock). if the peer still
-// takes packets at its last address, a dial from the new socket needs no hub.
-func (p *peer) redial() {
-	p.access.Lock()
 	addr, recent := p.lastAddr, time.Since(p.lastUp) < redialWindow
 	p.access.Unlock()
 	if t := p.direct.Load(); t != nil {
-		recent = true
-		p.node.goroutine(func() { p.drop(t) })
+		addr, recent = t.via.Load().addr, true
+		t.via.Store(newVia(main, addr))
+		p.suspect.Store(true)
+		t.send(nil, time.Now())
 	}
 	if recent && addr.IsValid() {
 		p.ensureDirect(punch.Path{Socket: punch.MainSocket, Addr: addr}, true)
@@ -203,20 +150,17 @@ func (n *Node) clientTLS(p *peer) *tls.Config {
 		}
 		return nil
 	})
-	p.access.Lock()
-	config.ClientSessionCache = p.sessions
-	p.access.Unlock()
 	return config
 }
 
-func (n *Node) accept(listener *quic.EarlyListener, socket punch.SocketID) {
+func (n *Node) accept(listener *quic.Listener, s *socket) {
 	n.goroutine(func() {
 		for {
 			conn, err := listener.Accept(n.ctx)
 			if err != nil {
 				return
 			}
-			n.goroutine(func() { n.adopt(conn, socket) })
+			n.adopt(conn, s)
 		}
 	})
 }
@@ -233,23 +177,17 @@ func (n *Node) identify(conn *quic.Conn) *peer {
 	return n.peerByKey(key)
 }
 
-// resumed connection names its peer at once and may carry 0-RTT packets;
-// a fresh one names it when the handshake completes.
-func (n *Node) adopt(conn *quic.Conn, socket punch.SocketID) {
-	ctx, cancel := context.WithTimeout(n.ctx, dialTimeout)
-	defer cancel()
+// adopt: a peer completed a handshake with us, so both ends hold the session.
+func (n *Node) adopt(conn *quic.Conn, s *socket) {
 	p := n.identify(conn)
-	if p == nil {
-		select {
-		case <-conn.HandshakeComplete():
-			p = n.identify(conn)
-		case <-conn.Context().Done():
-		case <-ctx.Done():
-		}
-	}
 	if p == nil {
 		conn.CloseWithError(0, "unknown peer")
 		return
 	}
-	p.prove(ctx, &tunnel{conn: conn, dialer: p.id, socket: socket, addr: addrPortOf(conn.RemoteAddr())})
+	t, err := n.newTunnel(p, conn, p.id, s, addrPortOf(conn.RemoteAddr()))
+	if err != nil {
+		conn.CloseWithError(0, "")
+		return
+	}
+	p.install(t)
 }
