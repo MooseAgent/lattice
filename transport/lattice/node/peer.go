@@ -2,6 +2,7 @@ package node
 
 import (
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -62,27 +63,32 @@ func (p *peer) touch(now time.Time) {
 	}
 }
 
-func (p *peer) send(packet []byte, now time.Time) {
-	p.touch(now)
-	t := p.direct.Load()
-	sent := t != nil && p.sendOn(t, packet, now)
-	if sent {
-		p.owed.owe(now)
-	}
-	if !sent || p.suspect.Load() {
-		p.node.hub.sendRelay(p.id, packet, now)
-	}
-}
+func tooLarge(packet []byte) bool { return len(packet) > maxDirectIP }
 
-func (p *peer) sendOn(t *tunnel, packet []byte, now time.Time) bool {
-	if len(packet) > maxDirectIP {
-		if p.oversized.CompareAndSwap(false, true) {
-			p.node.logger.Warn("packet of ", len(packet), " bytes to ", p.name(), " exceeds the direct path's ",
-				maxDirectIP, "; such packets go by relay, consider a lower mtu")
+// send takes IP packets for this peer: direct if there is a tunnel and they
+// fit, by relay if not, both ways while the tunnel is suspect.
+func (p *peer) send(packets [][]byte, now time.Time) {
+	p.touch(now)
+	sent := false
+	if t := p.direct.Load(); t != nil {
+		direct := packets
+		if slices.ContainsFunc(packets, tooLarge) {
+			if p.oversized.CompareAndSwap(false, true) {
+				p.node.logger.Warn("packets to ", p.name(), " exceed the direct path's ", maxDirectIP,
+					" bytes; such packets go by relay, consider a lower mtu")
+			}
+			direct = slices.DeleteFunc(slices.Clone(packets), tooLarge)
 		}
-		return false
+		if sent = len(direct) == 0 || t.send(direct, now); sent && len(direct) > 0 {
+			p.owed.owe(now)
+		}
 	}
-	return t.send(packet, now)
+	relayAll := !sent || p.suspect.Load()
+	for _, packet := range packets {
+		if relayAll || tooLarge(packet) {
+			p.node.hub.sendRelay(p.id, packet, now)
+		}
+	}
 }
 
 // watch: sent but silent too long makes the path suspect, until it hears again.

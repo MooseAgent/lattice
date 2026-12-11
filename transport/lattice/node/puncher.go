@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sagernet/quic-go"
 	"github.com/sagernet/sing-box/transport/lattice/punch"
 	"github.com/sagernet/sing-box/transport/lattice/session"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
@@ -17,17 +16,6 @@ import (
 )
 
 const candidateInterval = time.Minute
-
-type socket struct {
-	id        punch.SocketID
-	conn      net.PacketConn
-	transport *quic.Transport
-}
-
-func (s *socket) close() {
-	s.transport.Close()
-	s.conn.Close()
-}
 
 // puncher owns the UDP sockets and drives punch.Agent. lock order: Node, puncher, peer.
 type puncher struct {
@@ -116,7 +104,7 @@ func (pu *puncher) rebuild() error {
 		}
 	}
 	pu.access.Unlock()
-	// unlocked: close waits for QUIC's reader, which may wait for us in intercept
+	// unlocked: closing waits for QUIC to wind down
 	for _, s := range old {
 		s.close()
 	}
@@ -172,20 +160,16 @@ func (pu *puncher) openSocketLocked(port uint16) (*socket, error) {
 	if err != nil {
 		return nil, err
 	}
-	id := pu.nextSocket
+	s := newSocket(pu.nextSocket, conn)
 	pu.nextSocket++
-	s := &socket{id: id, conn: conn}
-	s.transport = &quic.Transport{
-		Conn:              conn,
-		PacketInterceptor: func(b []byte, addr net.Addr, _ quic.PacketInfo) bool { return pu.intercept(s, b, addr) },
-	}
 	listener, err := s.transport.Listen(n.serverTLS, quicConfig())
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
 	n.accept(listener, s)
-	pu.sockets[id] = s
+	n.goroutine(func() { pu.readLoop(s) })
+	pu.sockets[s.id] = s
 	return s, nil
 }
 
@@ -203,26 +187,34 @@ func addrPortOf(addr net.Addr) netip.AddrPort {
 	return netip.AddrPort{}
 }
 
-// on QUIC's read goroutine, for every datagram on a direct socket.
-func (pu *puncher) intercept(s *socket, b []byte, addr net.Addr) bool {
-	id, src := s.id, addrPortOf(addr)
-	if index, ok := session.Index(b); ok {
-		pu.node.open(s, src, index, b)
-		return true
-	}
-	if stun.Is(b) {
-		pu.stunReply(id, src, b)
-		return true
-	}
-	if !punch.MaybeProbe(b) {
-		return false
-	}
+// readLoop sorts what arrives on a socket: data to its tunnel, STUN and
+// probes to the puncher, the rest to QUIC.
+func (pu *puncher) readLoop(s *socket) {
+	n := pu.node
+	err := s.read(func(src netip.AddrPort, b []byte, now time.Time) {
+		if index, ok := session.Index(b); ok {
+			n.open(s, src, index, b, now)
+		} else if stun.Is(b) {
+			pu.stunReply(s.id, src, b)
+		} else if !punch.MaybeProbe(b) || !pu.probe(s, src, b, now) {
+			s.quic.offer(src, b)
+		}
+	})
 	pu.access.Lock()
 	defer pu.access.Unlock()
-	if pu.closed || pu.sockets[id] != s {
+	if !pu.closed && pu.sockets[s.id] == s {
+		n.logger.Debug("read direct UDP: ", err)
+		pu.stale = true
+	}
+}
+
+func (pu *puncher) probe(s *socket, src netip.AddrPort, b []byte, now time.Time) bool {
+	pu.access.Lock()
+	defer pu.access.Unlock()
+	if pu.closed || pu.sockets[s.id] != s {
 		return true
 	}
-	consumed := pu.agent.HandlePacket(id, src, b, time.Now())
+	consumed := pu.agent.HandlePacket(s.id, src, b, now)
 	pu.scheduleLocked()
 	return consumed
 }
@@ -436,7 +428,7 @@ func (pu *puncher) OpenSockets(count int) []punch.SocketID {
 	return ids
 }
 
-// async: close waits for QUIC's reader, which may wait for our lock in intercept.
+// async: closing waits for QUIC to wind down.
 func (pu *puncher) CloseSocket(id punch.SocketID) {
 	if s, ok := pu.sockets[id]; ok && id != punch.MainSocket {
 		delete(pu.sockets, id)

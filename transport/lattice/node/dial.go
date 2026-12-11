@@ -135,7 +135,7 @@ func (p *peer) redial(main *socket) {
 		addr, recent = t.via.Load().addr, true
 		t.via.Store(newVia(main, addr))
 		p.suspect.Store(true)
-		t.send(nil, time.Now())
+		t.send(hail, time.Now())
 	}
 	if recent && addr.IsValid() {
 		p.ensureDirect(punch.Path{Socket: punch.MainSocket, Addr: addr}, true)
