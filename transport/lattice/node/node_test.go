@@ -247,42 +247,84 @@ func TestRelayThenDirect(t *testing.T) {
 	}
 }
 
-// the mover dials from its new socket with 0-RTT; the peer follows without the hub's help.
-func TestRebindRedialsWithEarlyData(t *testing.T) {
-	m := newMesh(t, map[string]hub.Client{
+func directPair(t *testing.T) (m *mesh, laptop, server *Node, serverRx *captureHandler) {
+	m = newMesh(t, map[string]hub.Client{
 		"laptop": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
 		"server": {Address: host("100.100.0.2/32"), Tags: []string{"machine"}},
 	}, []hub.Rule{{From: []string{"human"}, To: []string{"machine"}}})
-	server, serverRx := m.join("server", true, "")
+	server, serverRx = m.join("server", true, "")
 	waitFor(t, "server in mesh", server.Ready)
-	laptop, _ := m.join("laptop", true, "")
-	var before *tunnel
+	laptop, _ = m.join("laptop", true, "")
 	waitFor(t, "direct tunnel on both sides", func() bool {
 		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
-		p := laptop.peerByID(m.ids["server"])
-		before = server.peerByID(m.ids["laptop"]).direct.Load()
-		return p != nil && p.direct.Load() != nil && before != nil
+		p, q := laptop.peerByID(m.ids["server"]), server.peerByID(m.ids["laptop"])
+		return p != nil && q != nil && p.direct.Load() != nil && q.direct.Load() != nil
 	})
+	return m, laptop, server, serverRx
+}
 
-	waitFor(t, "laptop to hold a session ticket", func() bool {
-		_, ok := laptop.peerByID(m.ids["server"]).sessions.Get("lattice")
-		return ok
-	})
+// the mover's packets go on under the keys it has, from its new socket; the
+// peer follows them there before any new handshake. One follows anyway.
+func TestSessionOutlivesRebind(t *testing.T) {
+	m, laptop, server, serverRx := directPair(t)
+	before := server.peerByID(m.ids["laptop"]).direct.Load()
+	was := before.via.Load().addr
 
 	laptop.Rebind()
+	started := time.Now()
 	laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "after rebind")})
 	serverRx.skipUntil(t, "after rebind")
-	started := time.Now()
-	var after *tunnel
-	waitFor(t, "server to follow the laptop's new socket", func() bool {
-		after = server.peerByID(m.ids["laptop"]).direct.Load()
-		return after != nil && after != before && after.addr != before.addr
+	// only a packet under the old keys moves the old tunnel
+	waitFor(t, "server to follow the laptop's packets to its new socket", func() bool {
+		return before.via.Load().addr != was
+	})
+	waitFor(t, "a new handshake to replace the tunnel", func() bool {
+		after := server.peerByID(m.ids["laptop"]).direct.Load()
+		return after != nil && after != before
 	})
 	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("server took %v to follow", elapsed)
+		t.Fatalf("redial took %v", elapsed)
 	}
-	if !after.conn.ConnectionState().Used0RTT {
-		t.Fatal("redial did not use 0-RTT")
+}
+
+// traffic one way only: the receiver's answers keep the sender from doubting
+// the path, and from paying for a copy by relay.
+func TestOneWayTrafficKeepsThePathTrusted(t *testing.T) {
+	m, laptop, _, serverRx := directPair(t)
+	p := laptop.peerByID(m.ids["server"])
+	for range 40 {
+		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "one way")})
+		time.Sleep(10 * time.Millisecond)
+		if p.suspect.Load() {
+			t.Fatal("path became suspect although the peer was receiving")
+		}
+	}
+	serverRx.skipUntil(t, "one way")
+}
+
+// a packet that is not the newest says nothing about where the peer is: a
+// late or replayed one must not pull the tunnel to another address.
+func TestOnlyTheNewestPacketMovesTheTunnel(t *testing.T) {
+	m, laptop, server, _ := directPair(t)
+	p, q := laptop.peerByID(m.ids["server"]), server.peerByID(m.ids["laptop"])
+	out, in := p.direct.Load(), q.direct.Load()
+	was := in.via.Load()
+	late, err := out.session.Seal(nil, udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "late"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.send(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "newer"), time.Now())
+	elsewhere, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer elsewhere.Close()
+	if _, err = elsewhere.WriteTo(late, was.socket.conn.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if now := in.via.Load(); now.addr != was.addr {
+		t.Fatalf("tunnel moved to %v on a late packet", now.addr)
 	}
 }
 

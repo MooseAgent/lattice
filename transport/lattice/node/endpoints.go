@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/sagernet/quic-go"
 	"github.com/sagernet/sing-box/transport/lattice/punch"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 )
@@ -103,12 +104,15 @@ func (pu *puncher) setRemoteLocked(short uint32, e wire.Endpoints, inTunnel bool
 }
 
 func (p *peer) tell(endpoints []byte) {
-	t := p.direct.Load()
-	if t == nil || len(endpoints) == 0 {
-		return
+	if t := p.direct.Load(); t != nil && len(endpoints) > 0 {
+		t.report(p.node, endpoints)
 	}
-	p.node.goroutine(func() {
-		ctx, cancel := context.WithTimeout(p.node.ctx, controlTimeout)
+}
+
+// report sends our endpoints on a stream of their own.
+func (t *tunnel) report(n *Node, endpoints []byte) {
+	n.goroutine(func() {
+		ctx, cancel := context.WithTimeout(n.ctx, controlTimeout)
 		defer cancel()
 		stream, err := t.conn.OpenUniStreamSync(ctx)
 		if err != nil {
@@ -120,18 +124,26 @@ func (p *peer) tell(endpoints []byte) {
 	})
 }
 
+func (p *peer) readReport(stream *quic.ReceiveStream) {
+	stream.SetReadDeadline(time.Now().Add(controlTimeout))
+	body, err := io.ReadAll(io.LimitReader(stream, wire.MaxEndpointsSize+1))
+	stream.CancelRead(0)
+	if err == nil && len(body) > 0 && len(body) <= wire.MaxEndpointsSize {
+		p.node.punch.endpoints(p.id, body, true)
+	}
+}
+
+// controlLoop ends with the connection. The tunnel ends with it, unless our
+// own move closed it: then the session waits for the redial.
 func (p *peer) controlLoop(t *tunnel) {
-	n := p.node
 	for {
-		stream, err := t.conn.AcceptUniStream(n.ctx)
+		stream, err := t.conn.AcceptUniStream(p.node.ctx)
 		if err != nil {
+			if t.stranded.Load() == 0 {
+				p.drop(t)
+			}
 			return
 		}
-		stream.SetReadDeadline(time.Now().Add(controlTimeout))
-		body, err := io.ReadAll(io.LimitReader(stream, wire.MaxEndpointsSize+1))
-		stream.CancelRead(0)
-		if err == nil && len(body) <= wire.MaxEndpointsSize {
-			n.punch.endpoints(p.id, body, true)
-		}
+		p.readReport(stream)
 	}
 }

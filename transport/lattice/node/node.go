@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/punch"
+	"github.com/sagernet/sing-box/transport/lattice/session"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 	"github.com/sagernet/sing/common/logger"
 )
@@ -44,18 +45,18 @@ type Options struct {
 const sweepInterval = time.Minute
 
 type Node struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	logger logger.ContextLogger
-	id     wire.ID
-	key    wire.Key
-	cert   tls.Certificate
-	// one config for all sockets: session tickets outlive a rebuild
+	ctx       context.Context
+	cancel    context.CancelFunc
+	logger    logger.ContextLogger
+	id        wire.ID
+	key       wire.Key
+	cert      tls.Certificate
 	serverTLS *tls.Config
 	handler   Handler
 	exit      string
 	flows     *flowTable
 	inbox     *inbox
+	tunnels   *tunnelTable
 	hub       *hubLink
 	byID      atomic.Pointer[map[wire.ID]*peer]
 
@@ -101,6 +102,7 @@ func New(options Options) (*Node, error) {
 		exit:    options.ExitNode,
 		flows:   newFlowTable(),
 		inbox:   newInbox(),
+		tunnels: newTunnelTable(),
 		peers:   make(map[wire.ID]*peer),
 	}
 	n.serverTLS = baseTLS(cert, func(key ed25519.PublicKey) error {
@@ -133,6 +135,9 @@ func New(options Options) (*Node, error) {
 
 func (n *Node) Start() error {
 	if n.punch != nil {
+		if !session.Accelerated() {
+			n.logger.Warn("this CPU has no AES instructions: direct paths will be slow")
+		}
 		if err := n.punch.start(); err != nil {
 			return err
 		}

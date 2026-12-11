@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-const alpn = "lattice/1"
+const alpn = "lattice/2"
 
 func nodeCertificate(key ed25519.PrivateKey) (tls.Certificate, error) {
 	template := &x509.Certificate{
@@ -25,16 +25,17 @@ func nodeCertificate(key ed25519.PrivateKey) (tls.Certificate, error) {
 }
 
 // identity is the pinned Ed25519 key from the netmap; the TLS handshake proves
-// possession. VerifyConnection also runs on resumed sessions, so a peer that
-// left the netmap cannot resume.
+// possession. No resumption: a handshake takes one round trip either way, and
+// packets do not wait for it.
 func baseTLS(cert tls.Certificate, verify func(ed25519.PublicKey) error) *tls.Config {
 	return &tls.Config{
-		MinVersion:         tls.VersionTLS13,
-		Certificates:       []tls.Certificate{cert},
-		NextProtos:         []string{alpn},
-		ServerName:         "lattice",
-		InsecureSkipVerify: true,
-		ClientAuth:         tls.RequireAnyClientCert,
+		MinVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+		Certificates:           []tls.Certificate{cert},
+		NextProtos:             []string{alpn},
+		ServerName:             "lattice",
+		InsecureSkipVerify:     true,
+		ClientAuth:             tls.RequireAnyClientCert,
 		VerifyConnection: func(state tls.ConnectionState) error {
 			if len(state.PeerCertificates) != 1 {
 				return errors.New("lattice: want exactly one peer certificate")

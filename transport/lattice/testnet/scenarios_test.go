@@ -300,8 +300,9 @@ func TestNetworkSwitch(t *testing.T) {
 	w.requireDelivery(1)
 }
 
-// b accepts packets from any source, so a can reach it from the new network
-// with no rendezvous: the tunnel returns by a 0-RTT redial, even with the hub down.
+// b accepts packets from any source, so a's packets reach it from the new
+// network under the keys they already share, with no rendezvous and even
+// with the hub down.
 func TestNetworkSwitchReachablePeer(t *testing.T) {
 	for _, hubDown := range []bool{false, true} {
 		name := "hub up"
