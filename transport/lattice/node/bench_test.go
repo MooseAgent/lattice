@@ -8,12 +8,18 @@ import (
 
 	"github.com/sagernet/sing-box/transport/lattice/hub"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing/common/buf"
 )
 
 type countHandler struct{ packets atomic.Int64 }
 
-func (h *countHandler) DeliverPackets(packets [][]byte) { h.packets.Add(int64(len(packets))) }
-func (h *countHandler) SelfUpdated(wire.Node)           {}
+func (h *countHandler) Headroom() int { return 0 }
+
+func (h *countHandler) DeliverPackets(packets []*buf.Buffer) {
+	h.packets.Add(int64(len(packets)))
+	buf.ReleaseMulti(packets)
+}
+func (h *countHandler) SelfUpdated(wire.Node) {}
 
 func benchmarkPath(b *testing.B, direct bool) {
 	m := newMesh(b, map[string]hub.Client{

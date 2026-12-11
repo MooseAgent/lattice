@@ -195,10 +195,13 @@ func (n *Node) open(s *socket, src netip.AddrPort, index uint32, datagram []byte
 	if t == nil {
 		return
 	}
-	packet, newest, err := t.session.Open(nil, datagram)
+	buffer := n.buffer(len(datagram) - session.Overhead)
+	packet, newest, err := t.session.Open(buffer.FreeBytes()[:0], datagram)
 	if err != nil {
+		buffer.Release()
 		return
 	}
+	buffer.Extend(len(packet))
 	now := time.Now()
 	p := t.peer
 	if p.direct.Load() == t {
@@ -213,12 +216,13 @@ func (n *Node) open(s *socket, src netip.AddrPort, index uint32, datagram []byte
 		}
 		p.heard(t, now)
 	}
-	if len(packet) == 0 {
+	if buffer.IsEmpty() {
+		buffer.Release()
 		return
 	}
 	p.touch(now)
 	if t.sent.due(now, heardDelay) {
 		t.send(nil, now)
 	}
-	n.receive(p, packet, now)
+	n.receive(p, buffer, now)
 }

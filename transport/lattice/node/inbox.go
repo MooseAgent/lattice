@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/queue"
+	"github.com/sagernet/sing/common/buf"
 )
 
 const (
@@ -19,20 +20,22 @@ const (
 // the wait happens here, where CoDel decides what to drop.
 type inbox struct {
 	access  sync.Mutex
-	packets queue.CoDel
+	packets queue.CoDel[*buf.Buffer]
 	ready   chan struct{}
 }
 
 func newInbox() *inbox {
 	return &inbox{
-		packets: queue.CoDel{FIFO: queue.FIFO{MaxBytes: maxInboxBytes, MaxAge: maxInboxAge}},
-		ready:   make(chan struct{}, 1),
+		packets: queue.CoDel[*buf.Buffer]{FIFO: queue.FIFO[*buf.Buffer]{
+			MaxBytes: maxInboxBytes, MaxAge: maxInboxAge, Dropped: (*buf.Buffer).Release,
+		}},
+		ready: make(chan struct{}, 1),
 	}
 }
 
-func (i *inbox) push(packet []byte, now time.Time) {
+func (i *inbox) push(packet *buf.Buffer, now time.Time) {
 	i.access.Lock()
-	i.packets.Push(queue.Packet{Data: packet, At: now})
+	i.packets.Push(packet, packet.Len(), now)
 	i.access.Unlock()
 	select {
 	case i.ready <- struct{}{}:
@@ -40,7 +43,7 @@ func (i *inbox) push(packet []byte, now time.Time) {
 	}
 }
 
-func (i *inbox) take(batch [][]byte, now time.Time) [][]byte {
+func (i *inbox) take(batch []*buf.Buffer, now time.Time) []*buf.Buffer {
 	i.access.Lock()
 	defer i.access.Unlock()
 	for len(batch) < inboxBatch {
@@ -54,7 +57,7 @@ func (i *inbox) take(batch [][]byte, now time.Time) [][]byte {
 }
 
 func (n *Node) deliverLoop() {
-	var batch [][]byte
+	var batch []*buf.Buffer
 	for {
 		if batch = n.inbox.take(batch[:0], time.Now()); len(batch) == 0 {
 			select {
