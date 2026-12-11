@@ -16,12 +16,15 @@ import (
 	"github.com/sagernet/sing-box/transport/lattice/punch"
 	"github.com/sagernet/sing-box/transport/lattice/session"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/logger"
 )
 
 type Handler interface {
-	// packets are only valid during the call, which may wait for the stack
-	DeliverPackets(packets [][]byte)
+	// Headroom is what DeliverPackets wants free in front of each packet.
+	Headroom() int
+	// DeliverPackets takes over the packets. It may wait for the stack.
+	DeliverPackets(packets []*buf.Buffer)
 	SelfUpdated(self wire.Node)
 }
 

@@ -16,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/transport/lattice/hub"
 	"github.com/sagernet/sing-box/transport/lattice/punch"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/tailscale/net/stun"
 )
@@ -28,10 +29,13 @@ type captureHandler struct {
 
 func newCapture() *captureHandler { return &captureHandler{packets: make(chan []byte, 64)} }
 
-func (h *captureHandler) DeliverPackets(packets [][]byte) {
+func (h *captureHandler) Headroom() int { return 0 }
+
+func (h *captureHandler) DeliverPackets(packets []*buf.Buffer) {
 	for _, p := range packets {
-		h.packets <- append([]byte(nil), p...)
+		h.packets <- append([]byte(nil), p.Bytes()...)
 	}
+	buf.ReleaseMulti(packets)
 }
 
 func (h *captureHandler) SelfUpdated(self wire.Node) {
@@ -441,8 +445,8 @@ func TestExitNodeAndSpoofing(t *testing.T) {
 	phoneRx.expect(t, "answer")
 
 	forger := phone.peerByID(m.ids["other"])
-	phone.receive(forger, udpPacket(ap("1.1.1.1:53"), ap("100.100.0.1:6000"), "forged"), time.Now())
-	phone.receive(forger, udpPacket(ap("100.100.0.3:53"), ap("100.100.0.1:6000"), "unsolicited"), time.Now())
+	phone.receive(forger, buf.As(udpPacket(ap("1.1.1.1:53"), ap("100.100.0.1:6000"), "forged")), time.Now())
+	phone.receive(forger, buf.As(udpPacket(ap("100.100.0.3:53"), ap("100.100.0.1:6000"), "unsolicited")), time.Now())
 	phoneRx.expectNone(t)
 }
 

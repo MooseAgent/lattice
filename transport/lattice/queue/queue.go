@@ -1,5 +1,5 @@
-// Package queue holds packets waiting for something slower than their
-// arrival: a TCP connection to the hub, or the local stack.
+// Package queue holds what waits for something slower than its arrival:
+// frames for a TCP connection to the hub, packets for the local stack.
 package queue
 
 import (
@@ -16,76 +16,91 @@ const (
 	codelFloor = 2 * 1500
 )
 
-// Packet is a datagram and when it was queued.
-type Packet struct {
-	Data []byte
-	At   time.Time
+type entry[T any] struct {
+	item T
+	size int
+	at   time.Time
 }
 
-// FIFO is bounded in bytes. It drops its oldest packet when full, and packets
-// past MaxAge when read.
-type FIFO struct {
+// FIFO is bounded in bytes. It gives up on its oldest item when full, and on
+// items past MaxAge when read.
+type FIFO[T any] struct {
 	MaxBytes int
 	MaxAge   time.Duration
+	// Dropped, if set, takes every item the queue gives up on.
+	Dropped func(T)
 
-	entries []Packet
+	entries []entry[T]
 	head    int
 	count   int
 	bytes   int
 }
 
-func (q *FIFO) Push(entry Packet) {
-	for q.count > 0 && q.bytes+len(entry.Data) > q.MaxBytes {
-		q.shift()
+func (q *FIFO[T]) Push(item T, size int, at time.Time) {
+	for q.count > 0 && q.bytes+size > q.MaxBytes {
+		q.drop(q.shift())
 	}
 	q.grow()
-	q.entries[(q.head+q.count)%len(q.entries)] = entry
+	q.entries[(q.head+q.count)%len(q.entries)] = entry[T]{item, size, at}
 	q.count++
-	q.bytes += len(entry.Data)
+	q.bytes += size
 }
 
-func (q *FIFO) grow() {
+// PushFront puts an item back at the head.
+func (q *FIFO[T]) PushFront(item T, size int, at time.Time) {
+	q.grow()
+	q.head = (q.head - 1 + len(q.entries)) % len(q.entries)
+	q.entries[q.head] = entry[T]{item, size, at}
+	q.count++
+	q.bytes += size
+}
+
+func (q *FIFO[T]) Pop(now time.Time) (T, bool) {
+	e, ok := q.pop(now)
+	return e.item, ok
+}
+
+func (q *FIFO[T]) grow() {
 	if q.count < len(q.entries) {
 		return
 	}
-	grown := make([]Packet, max(16, 2*q.count))
+	grown := make([]entry[T], max(16, 2*q.count))
 	n := copy(grown, q.entries[q.head:])
 	copy(grown[n:], q.entries[:q.head])
 	q.entries, q.head = grown, 0
 }
 
-// PushFront puts a packet back at the head.
-func (q *FIFO) PushFront(entry Packet) {
-	q.grow()
-	q.head = (q.head - 1 + len(q.entries)) % len(q.entries)
-	q.entries[q.head] = entry
-	q.count++
-	q.bytes += len(entry.Data)
-}
-
-func (q *FIFO) shift() Packet {
-	entry := q.entries[q.head]
-	q.entries[q.head] = Packet{}
+func (q *FIFO[T]) shift() entry[T] {
+	e := q.entries[q.head]
+	q.entries[q.head] = entry[T]{}
 	q.head = (q.head + 1) % len(q.entries)
 	q.count--
-	q.bytes -= len(entry.Data)
-	return entry
+	q.bytes -= e.size
+	return e
 }
 
-func (q *FIFO) Pop(now time.Time) (Packet, bool) {
-	for q.count > 0 {
-		if entry := q.shift(); now.Sub(entry.At) <= q.MaxAge {
-			return entry, true
-		}
+func (q *FIFO[T]) drop(e entry[T]) {
+	if q.Dropped != nil {
+		q.Dropped(e.item)
 	}
-	return Packet{}, false
 }
 
-// CoDel is a FIFO under CoDel: when packets keep waiting too long it drops
+func (q *FIFO[T]) pop(now time.Time) (entry[T], bool) {
+	for q.count > 0 {
+		e := q.shift()
+		if now.Sub(e.at) <= q.MaxAge {
+			return e, true
+		}
+		q.drop(e)
+	}
+	return entry[T]{}, false
+}
+
+// CoDel is a FIFO under CoDel: when items keep waiting too long it drops
 // from the head, at a rising rate, until the senders slow down. The queue
 // then stays short at any link rate, without a size tuned for one.
-type CoDel struct {
-	FIFO
+type CoDel[T any] struct {
+	FIFO[T]
 	firstAbove time.Time
 	dropNext   time.Time
 	drops      int
@@ -93,8 +108,8 @@ type CoDel struct {
 	dropping   bool
 }
 
-func (c *CoDel) standing(entry Packet, now time.Time) bool {
-	if now.Sub(entry.At) < codelTarget || c.bytes <= codelFloor {
+func (c *CoDel[T]) standing(e entry[T], now time.Time) bool {
+	if now.Sub(e.at) < codelTarget || c.bytes <= codelFloor {
 		c.firstAbove = time.Time{}
 		return false
 	}
@@ -105,36 +120,42 @@ func (c *CoDel) standing(entry Packet, now time.Time) bool {
 	return !now.Before(c.firstAbove)
 }
 
-func (c *CoDel) controlLaw(from time.Time) time.Time {
+func (c *CoDel[T]) controlLaw(from time.Time) time.Time {
 	return from.Add(time.Duration(float64(codelInterval) / math.Sqrt(float64(c.drops))))
 }
 
-func (c *CoDel) Pop(now time.Time) ([]byte, bool) {
-	entry, ok := c.FIFO.Pop(now)
+// next drops e and pops the one behind it.
+func (c *CoDel[T]) next(e entry[T], now time.Time) (entry[T], bool) {
+	c.drop(e)
+	return c.pop(now)
+}
+
+func (c *CoDel[T]) Pop(now time.Time) (item T, ok bool) {
+	e, ok := c.pop(now)
 	if !ok {
 		c.dropping = false
-		return nil, false
+		return item, false
 	}
-	standing := c.standing(entry, now)
+	standing := c.standing(e, now)
 	switch {
 	case c.dropping && !standing:
 		c.dropping = false
 	case c.dropping:
 		for c.dropping && !now.Before(c.dropNext) {
 			c.drops++
-			if entry, ok = c.FIFO.Pop(now); !ok {
+			if e, ok = c.next(e, now); !ok {
 				c.dropping = false
-				return nil, false
+				return item, false
 			}
-			if c.standing(entry, now) {
+			if c.standing(e, now) {
 				c.dropNext = c.controlLaw(c.dropNext)
 			} else {
 				c.dropping = false
 			}
 		}
 	case standing:
-		if entry, ok = c.FIFO.Pop(now); !ok {
-			return nil, false
+		if e, ok = c.next(e, now); !ok {
+			return item, false
 		}
 		c.dropping = true
 		// resume the drop rate of a recent episode
@@ -146,5 +167,5 @@ func (c *CoDel) Pop(now time.Time) ([]byte, bool) {
 		c.dropNext = c.controlLaw(now)
 		c.lastDrops = c.drops
 	}
-	return entry.Data, true
+	return e.item, true
 }

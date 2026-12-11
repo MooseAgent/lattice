@@ -36,16 +36,16 @@ type Outbox struct {
 	state  map[Slot][]byte
 	// slots with a frame waiting, oldest first
 	dirty   []Slot
-	signals queue.FIFO
-	data    queue.CoDel
+	signals queue.FIFO[[]byte]
+	data    queue.CoDel[[]byte]
 	ready   chan struct{}
 }
 
 func New() *Outbox {
 	return &Outbox{
 		state:   make(map[Slot][]byte),
-		signals: queue.FIFO{MaxBytes: MaxSignalBytes, MaxAge: MaxSignalAge},
-		data:    queue.CoDel{FIFO: queue.FIFO{MaxBytes: MaxDataBytes, MaxAge: MaxDataAge}},
+		signals: queue.FIFO[[]byte]{MaxBytes: MaxSignalBytes, MaxAge: MaxSignalAge},
+		data:    queue.CoDel[[]byte]{FIFO: queue.FIFO[[]byte]{MaxBytes: MaxDataBytes, MaxAge: MaxDataAge}},
 		ready:   make(chan struct{}, 1),
 	}
 }
@@ -65,14 +65,14 @@ func (o *Outbox) State(slot Slot, frame []byte) {
 // retries what gets lost.
 func (o *Outbox) Signal(frame []byte, now time.Time) {
 	o.access.Lock()
-	o.signals.Push(queue.Packet{Data: frame, At: now})
+	o.signals.Push(frame, len(frame), now)
 	o.access.Unlock()
 	o.wake()
 }
 
 func (o *Outbox) Data(frame []byte, now time.Time) {
 	o.access.Lock()
-	o.data.Push(queue.Packet{Data: frame, At: now})
+	o.data.Push(frame, len(frame), now)
 	o.access.Unlock()
 	o.wake()
 }
@@ -96,7 +96,7 @@ func (o *Outbox) Take(buf []byte, now time.Time) []byte {
 // the next connection, if still fresh then.
 func (o *Outbox) Return(batch []byte, taken time.Time) {
 	o.access.Lock()
-	o.data.PushFront(queue.Packet{Data: batch, At: taken})
+	o.data.PushFront(batch, len(batch), taken)
 	o.access.Unlock()
 	o.wake()
 }
@@ -110,7 +110,7 @@ func (o *Outbox) next(now time.Time) ([]byte, bool) {
 		return frame, true
 	}
 	if signal, ok := o.signals.Pop(now); ok {
-		return signal.Data, true
+		return signal, true
 	}
 	return o.data.Pop(now)
 }

@@ -209,17 +209,11 @@ func (e *ClientEndpoint) localAddresses() []netip.Prefix {
 	return e.address
 }
 
-func (e *ClientEndpoint) DeliverPackets(packets [][]byte) {
-	headroom := e.device.FrontHeadroom()
-	buffers := make([]*buf.Buffer, 0, len(packets))
-	for _, packet := range packets {
-		buffer := buf.NewSize(headroom + len(packet))
-		buffer.Resize(headroom, 0)
-		common.Must1(buffer.Write(packet))
-		buffers = append(buffers, buffer)
-	}
-	err := e.device.WaitWriteInboundBuffers(buffers)
-	buf.ReleaseMulti(buffers)
+func (e *ClientEndpoint) Headroom() int { return e.device.FrontHeadroom() }
+
+func (e *ClientEndpoint) DeliverPackets(packets []*buf.Buffer) {
+	err := e.device.WaitWriteInboundBuffers(packets)
+	buf.ReleaseMulti(packets)
 	if err != nil {
 		e.logger.Debug("deliver packets: ", err)
 	}
