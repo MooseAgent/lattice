@@ -251,8 +251,11 @@ func TestConeToCone(t *testing.T) {
 	// punching may succeed with no probe dropped, so show the filter is there
 	before := w.unsolicitedDrops("a-wifi")
 	w.sh("ip", "netns", "exec", w.ns("stun"), "bash", "-c", "echo unsolicited > /dev/udp/"+aWifi.wan+"/40000")
-	if w.unsolicitedDrops("a-wifi") == before {
-		t.Fatal("a's NAT let an unsolicited packet in, so nothing here needed a hole punched")
+	// the packet crosses the core before the NAT sees it
+	for deadline := time.Now().Add(2 * time.Second); w.unsolicitedDrops("a-wifi") == before; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a's NAT let an unsolicited packet in, so nothing here needed a hole punched")
+		}
 	}
 }
 
