@@ -200,7 +200,7 @@ func (h *hubLink) readLoop(conn net.Conn) error {
 	reader := bufio.NewReaderSize(conn, wire.ReadBuffer)
 	for {
 		conn.SetReadDeadline(time.Now().Add(hubReadTimeout))
-		frame, err := wire.ReadFrame(reader)
+		frame, err := wire.ReadFrame(reader, wire.MaxHubFrame)
 		if err != nil {
 			return err
 		}

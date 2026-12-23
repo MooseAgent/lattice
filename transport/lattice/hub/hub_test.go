@@ -31,7 +31,7 @@ func (c *testClient) send(t wire.FrameType, parts ...[]byte) {
 
 func (c *testClient) read() wire.Frame {
 	c.conn.SetReadDeadline(time.Now().Add(time.Second))
-	f, err := wire.ReadFrame(c.reader)
+	f, err := wire.ReadFrame(c.reader, wire.MaxHubFrame)
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func (c *testClient) read() wire.Frame {
 
 func (c *testClient) expectNothing() {
 	c.conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-	if f, err := wire.ReadFrame(c.reader); err == nil {
+	if f, err := wire.ReadFrame(c.reader, wire.MaxHubFrame); err == nil {
 		c.t.Fatalf("unexpected frame %d", f.Type)
 	}
 }
@@ -167,7 +167,7 @@ func TestHubRejects(t *testing.T) {
 	first, _ := f.connect(enabled)
 	f.connect(enabled)
 	first.conn.SetReadDeadline(time.Now().Add(time.Second))
-	if _, err := wire.ReadFrame(first.reader); err == nil {
+	if _, err := wire.ReadFrame(first.reader, wire.MaxHubFrame); err == nil {
 		t.Fatal("replaced session still open")
 	}
 }
@@ -189,8 +189,26 @@ func TestReconnectDoesNotWaitForTheOldConnectionToClose(t *testing.T) {
 	first, _ := f.connectThrough(id, func(conn net.Conn) net.Conn { return slowClose{conn, wait} })
 	f.connect(id)
 	first.conn.SetReadDeadline(time.Now().Add(time.Second))
-	if _, err := wire.ReadFrame(first.reader); err == nil {
+	if _, err := wire.ReadFrame(first.reader, wire.MaxHubFrame); err == nil {
 		t.Fatal("replaced session still open")
+	}
+}
+
+func TestHelloIsHeldToItsSize(t *testing.T) {
+	f := newFixture(t, map[wire.ID]Client{wire.NewID(): {Address: host("100.100.0.1/32")}}, nil)
+	server, client := net.Pipe()
+	defer client.Close()
+	served := make(chan error, 1)
+	go func() { served <- f.hub.Serve(context.Background(), server) }()
+	// a length field only: the hub must not wait for, or make room for, the body
+	go client.Write(wire.AppendFrame(nil, wire.FrameHello, make([]byte, wire.HelloLen+1))[:3])
+	select {
+	case err := <-served:
+		if err == nil {
+			t.Fatal("oversized hello accepted")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("hub waits for an oversized hello")
 	}
 }
 
@@ -293,7 +311,7 @@ func TestHubControlPassesRelayedData(t *testing.T) {
 	}
 	for {
 		cb.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-		frame, err := wire.ReadFrame(cb.reader)
+		frame, err := wire.ReadFrame(cb.reader, wire.MaxHubFrame)
 		if err != nil {
 			break
 		}

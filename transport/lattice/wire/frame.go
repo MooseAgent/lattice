@@ -22,7 +22,14 @@ const (
 	FrameEndpoints
 )
 
-const MaxFrameSize = 1 << 20
+// Largest frame body each end may send. A reader holds its peer to it, so a
+// length field alone makes no one set memory aside.
+const (
+	// the netmap
+	MaxHubFrame = 1 << 20
+	// a relayed IP packet behind the ID it goes to
+	MaxClientFrame = len(ID{}) + 1<<16
+)
 
 // ReadBuffer holds many frames per read at high rates.
 const ReadBuffer = 64 << 10
@@ -36,7 +43,7 @@ type Frame struct {
 }
 
 // frame: type u8 | body length uvarint | body
-func ReadFrame(r *bufio.Reader) (Frame, error) {
+func ReadFrame(r *bufio.Reader, limit int) (Frame, error) {
 	t, err := r.ReadByte()
 	if err != nil {
 		return Frame{}, err
@@ -45,7 +52,7 @@ func ReadFrame(r *bufio.Reader) (Frame, error) {
 	if err != nil {
 		return Frame{}, err
 	}
-	if n > MaxFrameSize {
+	if n > uint64(limit) {
 		return Frame{}, errors.New("frame too large")
 	}
 	raw := make([]byte, 0, 1+binary.MaxVarintLen32+int(n))

@@ -80,7 +80,7 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 	defer conn.Close()
 	reader := bufio.NewReaderSize(conn, wire.ReadBuffer)
 	conn.SetReadDeadline(time.Now().Add(helloTimeout))
-	first, err := wire.ReadFrame(reader)
+	first, err := wire.ReadFrame(reader, wire.HelloLen)
 	if err != nil {
 		return E.Cause(err, "read hello")
 	}
@@ -108,7 +108,7 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 
 	go h.writeLoop(s)
 	for {
-		frame, err := wire.ReadFrame(reader)
+		frame, err := wire.ReadFrame(reader, wire.MaxClientFrame)
 		if err != nil {
 			return err
 		}

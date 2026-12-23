@@ -40,7 +40,7 @@ func (f *fakeHub) dial(ctx context.Context) (net.Conn, error) {
 	go func() {
 		reader := bufio.NewReader(server)
 		for {
-			frame, err := wire.ReadFrame(reader)
+			frame, err := wire.ReadFrame(reader, wire.MaxClientFrame)
 			if err != nil {
 				return
 			}

@@ -69,7 +69,7 @@ func TestFrames(t *testing.T) {
 	stream = AppendFrame(stream, FrameRelay, id[:], []byte("payload"))
 	stream = AppendFrame(stream, FramePing)
 	r := bufio.NewReader(bytes.NewReader(stream))
-	f, err := ReadFrame(r)
+	f, err := ReadFrame(r, MaxClientFrame)
 	if err != nil || f.Type != FrameRelay {
 		t.Fatalf("first: %v", err)
 	}
@@ -77,11 +77,12 @@ func TestFrames(t *testing.T) {
 	if err != nil || peer != id || string(payload) != "payload" {
 		t.Fatalf("addressed: %v", err)
 	}
-	if f, err = ReadFrame(r); err != nil || f.Type != FramePing || len(f.Body) != 0 {
+	if f, err = ReadFrame(r, MaxClientFrame); err != nil || f.Type != FramePing || len(f.Body) != 0 {
 		t.Fatalf("second: %v", err)
 	}
-	huge := AppendFrame(nil, FrameNetmap, make([]byte, MaxFrameSize+1))
-	if _, err = ReadFrame(bufio.NewReader(bytes.NewReader(huge))); err == nil {
+	// the length field alone is enough to refuse
+	huge := AppendFrame(nil, FrameRelay, make([]byte, MaxClientFrame+1))[:4]
+	if _, err = ReadFrame(bufio.NewReader(bytes.NewReader(huge)), MaxClientFrame); err == nil {
 		t.Fatal("oversized frame accepted")
 	}
 }
