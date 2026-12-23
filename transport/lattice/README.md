@@ -79,7 +79,7 @@ A packet to a peer takes the direct path if there is one, and the hub otherwise.
 | | Relayed | Direct |
 | --- | --- | --- |
 | Carried by | the TCP connection to the hub | UDP between the two clients |
-| Protected by | the hub link's TLS, if it has one, hop by hop | AES-256-GCM, end to end |
+| Protected by | the hub link's TLS, if it has one, hop by hop | XAES-256-GCM, end to end |
 | Seen in clear by | the hub | the two clients |
 | Added to each packet | 23 bytes and the transport's framing | 29 bytes |
 
@@ -140,3 +140,4 @@ A relayed path is one TCP connection per client, and its rate is bounded by the 
 4. There is one hub. While it is down, existing direct tunnels work; relayed pairs and new pairs do not.
 5. Packets pass through a network stack in user space, and on a fast path that stack and the encryption set the rate. On a 2-core virtual machine that also ran the peer, the hub and the traffic generator, one TCP stream reached 1.0 to 1.2 Gbit/s over a direct path and 0.65 to 0.7 Gbit/s relayed, where the bare path gave 2.1 to 2.3 Gbit/s.
 6. The test network runs on Linux. Lattice builds for macOS, Windows and Android and is not tested there.
+7. A client's clock must be within 5 minutes of the hub's. The hub rejects a client whose clock is further off, and says so.
