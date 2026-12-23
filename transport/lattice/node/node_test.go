@@ -502,8 +502,15 @@ func TestExitNodeAndSpoofing(t *testing.T) {
 	phoneRx.expect(t, "answer")
 
 	forger := phone.peerByID(m.ids["other"])
-	phone.receive(forger, buf.As(udpPacket(ap("1.1.1.1:53"), ap("100.100.0.1:6000"), "forged")), time.Now())
-	phone.receive(forger, buf.As(udpPacket(ap("100.100.0.3:53"), ap("100.100.0.1:6000"), "unsolicited")), time.Now())
+	phone.receive(forger, buf.As(udpPacket(ap("1.1.1.1:53"), ap("100.100.0.1:6000"), "forged")), time.Now(), new(verdict))
+	phone.receive(forger, buf.As(udpPacket(ap("100.100.0.3:53"), ap("100.100.0.1:6000"), "unsolicited")), time.Now(), new(verdict))
+	phoneRx.expectNone(t)
+
+	// one batch: what the exit's packet was allowed says nothing for the forger's
+	now, batch := time.Now(), new(verdict)
+	phone.receive(phone.peerByID(m.ids["exit"]), buf.As(udpPacket(ap("1.1.1.1:53"), ap("100.100.0.1:6000"), "answer again")), now, batch)
+	phone.receive(forger, buf.As(udpPacket(ap("1.1.1.1:53"), ap("100.100.0.1:6000"), "forged in the batch")), now, batch)
+	phoneRx.expect(t, "answer again")
 	phoneRx.expectNone(t)
 }
 

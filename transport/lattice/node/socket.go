@@ -40,7 +40,9 @@ type socket struct {
 	// IPv6 socket: IPv4 peers are addressed in mapped form
 	mapped bool
 	// smaller of the receive and send buffers the kernel granted
-	buffer    int
+	buffer int
+	// the reader's
+	judged    verdict
 	quic      *quicConn
 	transport *quic.Transport
 }

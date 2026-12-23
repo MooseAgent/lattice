@@ -14,6 +14,17 @@ const (
 	maxFlows = 1 << 18
 )
 
+// verdict is what was decided for a flow, kept for the rest of its batch:
+// under load a batch is one flow or two, and each is looked up once.
+type verdict struct {
+	flow flowKey
+	// names the batch
+	now time.Time
+	// outbound: where the flow goes, nil if nowhere. inbound: who sent it.
+	peer *peer
+	ok   bool
+}
+
 type flow struct {
 	peer wire.ID
 	seen time.Time
