@@ -51,7 +51,9 @@ func newPeer(n *Node, info wire.Peer) *peer {
 func (p *peer) name() string { return describe(p.info.Load().Node) }
 
 func (p *peer) update(info wire.Peer) {
+	p.access.Lock()
 	old := p.info.Swap(&info)
+	p.access.Unlock()
 	if !old.PublicKey.Equal(info.PublicKey) {
 		p.closeTunnel()
 	}

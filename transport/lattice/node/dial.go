@@ -95,7 +95,8 @@ func (p *peer) install(t *tunnel) {
 	n := p.node
 	p.access.Lock()
 	old := p.direct.Load()
-	if p.closed || !t.replaces(old) {
+	// the netmap may have changed the peer's key while the handshake ran
+	if p.closed || !peerKey(t.conn).Equal(p.info.Load().PublicKey) || !t.replaces(old) {
 		p.access.Unlock()
 		n.discard(t)
 		return
@@ -165,21 +166,18 @@ func (n *Node) accept(listener *quic.Listener, s *socket) {
 	})
 }
 
-func (n *Node) identify(conn *quic.Conn) *peer {
-	certs := conn.ConnectionState().TLS.PeerCertificates
-	if len(certs) != 1 {
-		return nil
+// peerKey: the key the handshake proved the other end holds.
+func peerKey(conn *quic.Conn) ed25519.PublicKey {
+	if certs := conn.ConnectionState().TLS.PeerCertificates; len(certs) == 1 {
+		key, _ := certs[0].PublicKey.(ed25519.PublicKey)
+		return key
 	}
-	key, ok := certs[0].PublicKey.(ed25519.PublicKey)
-	if !ok {
-		return nil
-	}
-	return n.peerByKey(key)
+	return nil
 }
 
 // adopt: a peer completed a handshake with us, so both ends hold the session.
 func (n *Node) adopt(conn *quic.Conn, s *socket) {
-	p := n.identify(conn)
+	p := n.peerByKey(peerKey(conn))
 	if p == nil {
 		conn.CloseWithError(0, "unknown peer")
 		return
