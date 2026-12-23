@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"slices"
+
+	"github.com/sagernet/sing/common/buf"
 )
 
 type FrameType uint8
@@ -34,16 +36,25 @@ const (
 // ReadBuffer holds many frames per read at high rates.
 const ReadBuffer = 64 << 10
 
+// Frame is a frame as read. It lives in a pooled buffer: whoever has the
+// frame last releases Raw, or hands it on.
 type Frame struct {
 	Type FrameType
 	Body []byte
 	// Raw is the frame as encoded. Body is its tail, so a frame whose body is
 	// rewritten in place can be sent on without a copy.
-	Raw []byte
+	Raw *buf.Buffer
+	// Arrived: the frame, or its end, came off the connection in this read.
+	// Otherwise it lay in the buffer behind the frame before it, and arrived
+	// when that one did.
+	Arrived bool
 }
+
+const frameHeader = 1 + binary.MaxVarintLen64
 
 // frame: type u8 | body length uvarint | body
 func ReadFrame(r *bufio.Reader, limit int) (Frame, error) {
+	buffered := r.Buffered()
 	t, err := r.ReadByte()
 	if err != nil {
 		return Frame{}, err
@@ -55,14 +66,25 @@ func ReadFrame(r *bufio.Reader, limit int) (Frame, error) {
 	if n > uint64(limit) {
 		return Frame{}, errors.New("frame too large")
 	}
-	raw := make([]byte, 0, 1+binary.MaxVarintLen32+int(n))
-	raw = binary.AppendUvarint(append(raw, t), n)
-	header := len(raw)
-	raw = raw[:header+int(n)]
-	if _, err = io.ReadFull(r, raw[header:]); err != nil {
+	raw := buf.NewSize(frameHeader + int(n))
+	raw.Truncate(len(binary.AppendUvarint(append(raw.FreeBytes()[:0], t), n)))
+	body := raw.Extend(int(n))
+	if _, err = io.ReadFull(r, body); err != nil {
+		raw.Release()
 		return Frame{}, err
 	}
-	return Frame{Type: FrameType(t), Body: raw[header:], Raw: raw}, nil
+	return Frame{Type: FrameType(t), Body: body, Raw: raw, Arrived: buffered < raw.Len()}, nil
+}
+
+// NewFrame encodes a frame into a pooled buffer, for a queue that releases it.
+func NewFrame(t FrameType, parts ...[]byte) *buf.Buffer {
+	n := 0
+	for _, p := range parts {
+		n += len(p)
+	}
+	frame := buf.NewSize(frameHeader + n)
+	frame.Truncate(len(AppendFrame(frame.FreeBytes()[:0], t, parts...)))
+	return frame
 }
 
 func AppendFrame(dst []byte, t FrameType, parts ...[]byte) []byte {
@@ -70,7 +92,7 @@ func AppendFrame(dst []byte, t FrameType, parts ...[]byte) []byte {
 	for _, p := range parts {
 		n += len(p)
 	}
-	dst = slices.Grow(dst, 1+binary.MaxVarintLen64+n)
+	dst = slices.Grow(dst, frameHeader+n)
 	dst = append(dst, byte(t))
 	dst = binary.AppendUvarint(dst, uint64(n))
 	for _, p := range parts {

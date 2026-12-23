@@ -9,6 +9,7 @@ import (
 
 	"github.com/sagernet/sing-box/transport/lattice/queue"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing/common/buf"
 )
 
 const (
@@ -30,22 +31,28 @@ type Slot struct {
 	Peer wire.ID
 }
 
+// Signals and data pass through at a high rate, so their frames are pooled
+// buffers: the outbox takes them over and releases each once it is written
+// or given up. State frames are few and plain.
 type Outbox struct {
 	access sync.Mutex
 	state  map[Slot][]byte
 	// slots with a frame waiting, oldest first
 	dirty   []Slot
-	signals queue.FIFO[[]byte]
-	data    queue.CoDel[[]byte]
+	signals queue.FIFO[*buf.Buffer]
+	data    queue.CoDel[*buf.Buffer]
 	ready   chan struct{}
 }
 
 func New() *Outbox {
+	release := (*buf.Buffer).Release
 	return &Outbox{
 		state:   make(map[Slot][]byte),
-		signals: queue.FIFO[[]byte]{MaxBytes: MaxSignalBytes, MaxAge: MaxSignalAge},
-		data:    queue.CoDel[[]byte]{FIFO: queue.FIFO[[]byte]{MaxBytes: MaxDataBytes, MaxAge: MaxDataAge}},
-		ready:   make(chan struct{}, 1),
+		signals: queue.FIFO[*buf.Buffer]{MaxBytes: MaxSignalBytes, MaxAge: MaxSignalAge, Dropped: release},
+		data: queue.CoDel[*buf.Buffer]{FIFO: queue.FIFO[*buf.Buffer]{
+			MaxBytes: MaxDataBytes, MaxAge: MaxDataAge, Dropped: release,
+		}},
+		ready: make(chan struct{}, 1),
 	}
 }
 
@@ -62,56 +69,62 @@ func (o *Outbox) State(slot Slot, frame []byte) {
 
 // Signal queues a frame worth sending only soon and in order. The sender
 // retries what gets lost.
-func (o *Outbox) Signal(frame []byte, now time.Time) {
+func (o *Outbox) Signal(frame *buf.Buffer, now time.Time) {
 	o.access.Lock()
-	o.signals.Push(frame, len(frame), now)
+	o.signals.Push(frame, frame.Len(), now)
 	o.access.Unlock()
 	o.wake()
 }
 
-func (o *Outbox) Data(frame []byte, now time.Time) {
+func (o *Outbox) Data(frame *buf.Buffer, now time.Time) {
 	o.access.Lock()
-	o.data.Push(frame, len(frame), now)
+	o.data.Push(frame, frame.Len(), now)
 	o.access.Unlock()
 	o.wake()
 }
 
 // Take appends to buf the frames to write now, about a Batch of them: state,
 // then signals, then data.
-func (o *Outbox) Take(buf []byte, now time.Time) []byte {
+func (o *Outbox) Take(batch []byte, now time.Time) []byte {
 	o.access.Lock()
 	defer o.access.Unlock()
-	for len(buf) < Batch {
-		frame, ok := o.next(now)
+	for len(batch) < Batch {
+		frame, pooled, ok := o.next(now)
 		if !ok {
 			break
 		}
-		buf = append(buf, frame...)
+		batch = append(batch, frame...)
+		pooled.Release()
 	}
-	return buf
+	return batch
+}
+
+// next: the frame to write now, and the pooled buffer it lies in, if any.
+func (o *Outbox) next(now time.Time) ([]byte, *buf.Buffer, bool) {
+	if len(o.dirty) > 0 {
+		slot := o.dirty[0]
+		o.dirty = o.dirty[1:]
+		frame := o.state[slot]
+		delete(o.state, slot)
+		return frame, nil, true
+	}
+	pooled, ok := o.signals.Pop(now)
+	if !ok {
+		pooled, ok = o.data.Pop(now)
+	}
+	if !ok {
+		return nil, nil, false
+	}
+	return pooled.Bytes(), pooled, true
 }
 
 // Return puts back a batch whose write failed. It leaves first among data on
 // the next connection, if still fresh then.
 func (o *Outbox) Return(batch []byte, taken time.Time) {
 	o.access.Lock()
-	o.data.PushFront(batch, len(batch), taken)
+	o.data.PushFront(buf.As(batch), len(batch), taken)
 	o.access.Unlock()
 	o.wake()
-}
-
-func (o *Outbox) next(now time.Time) ([]byte, bool) {
-	if len(o.dirty) > 0 {
-		slot := o.dirty[0]
-		o.dirty = o.dirty[1:]
-		frame := o.state[slot]
-		delete(o.state, slot)
-		return frame, true
-	}
-	if signal, ok := o.signals.Pop(now); ok {
-		return signal, true
-	}
-	return o.data.Pop(now)
 }
 
 // Ready fires when a frame may be waiting.

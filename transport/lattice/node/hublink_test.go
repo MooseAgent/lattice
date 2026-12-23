@@ -17,11 +17,11 @@ import (
 
 type nopHandler struct{ connected chan struct{} }
 
-func (nopHandler) hubNetmap(wire.Netmap)        {}
-func (nopHandler) hubRelay(wire.ID, []byte)     {}
-func (nopHandler) hubSignal(wire.ID, []byte)    {}
-func (nopHandler) hubEndpoints(wire.ID, []byte) {}
-func (h nopHandler) hubConnected()              { h.connected <- struct{}{} }
+func (nopHandler) hubNetmap(wire.Netmap)               {}
+func (nopHandler) hubRelay(wire.ID, []byte, time.Time) {}
+func (nopHandler) hubSignal(wire.ID, []byte)           {}
+func (nopHandler) hubEndpoints(wire.ID, []byte)        {}
+func (h nopHandler) hubConnected()                     { h.connected <- struct{}{} }
 
 // fakeHub hands out pipe ends and reports what each session wrote.
 type fakeHub struct {
@@ -114,7 +114,7 @@ func TestHubKeepsFreshFramesAcrossReconnect(t *testing.T) {
 	receive(t, handler.connected, time.Second)
 	conn.Close()
 	var peer wire.ID
-	h.out.Data(wire.AppendFrame(nil, wire.FrameRelay, peer[:], relayTo(1)), time.Now().Add(-2*outbox.MaxDataAge))
+	h.out.Data(wire.NewFrame(wire.FrameRelay, peer[:], relayTo(1)), time.Now().Add(-2*outbox.MaxDataAge))
 	h.sendRelay(peer, relayTo(2), time.Now())
 	h.reset()
 	frame := receive(t, f.frames, 2*time.Second)

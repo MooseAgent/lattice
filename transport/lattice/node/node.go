@@ -58,10 +58,12 @@ type Node struct {
 	handler   Handler
 	exit      string
 	flows     *flowTable
-	inbox     *inbox
-	tunnels   *tunnelTable
-	hub       *hubLink
-	byID      atomic.Pointer[map[wire.ID]*peer]
+	// the hub reader's
+	relayed verdict
+	inbox   *inbox
+	tunnels *tunnelTable
+	hub     *hubLink
+	byID    atomic.Pointer[map[wire.ID]*peer]
 
 	egress   atomic.Pointer[netip.Addr]
 	rebound  stamp

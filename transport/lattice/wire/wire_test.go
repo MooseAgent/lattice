@@ -3,8 +3,10 @@ package wire
 import (
 	"bufio"
 	"bytes"
+	"io"
 	"net/netip"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/punch"
@@ -79,6 +81,14 @@ func TestFrames(t *testing.T) {
 	}
 	if f, err = ReadFrame(r, MaxClientFrame); err != nil || f.Type != FramePing || len(f.Body) != 0 {
 		t.Fatalf("second: %v", err)
+	}
+	// two frames in one read arrive once; a frame cut in two arrives with its end
+	slow := iotest.OneByteReader(bytes.NewReader(stream))
+	r = bufio.NewReaderSize(io.MultiReader(bytes.NewReader(stream), slow), 4096)
+	for i, arrived := range []bool{true, false, true, true} {
+		if f, err = ReadFrame(r, MaxClientFrame); err != nil || f.Arrived != arrived {
+			t.Fatalf("frame %d: arrived %v, want %v: %v", i, f.Arrived, arrived, err)
+		}
 	}
 	// the length field alone is enough to refuse
 	huge := AppendFrame(nil, FrameRelay, make([]byte, MaxClientFrame+1))[:4]

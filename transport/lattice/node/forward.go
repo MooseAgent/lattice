@@ -133,13 +133,11 @@ func (n *Node) admitsFlow(p *peer, flow flowKey, now time.Time) bool {
 	return n.flows.replyTo(flow, p.id, now)
 }
 
-func (n *Node) hubRelay(from wire.ID, packet []byte) {
+func (n *Node) hubRelay(from wire.ID, packet []byte, now time.Time) {
 	if p := n.peerByID(from); p != nil {
-		now := time.Now()
 		p.touch(now)
 		buffer := n.buffer(len(packet))
 		buffer.Write(packet)
-		var last verdict
-		n.receive(p, buffer, now, &last)
+		n.receive(p, buffer, now, &n.relayed)
 	}
 }

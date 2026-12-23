@@ -5,27 +5,29 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing/common/buf"
 
 	"github.com/stretchr/testify/require"
 )
 
 func drain(o *Outbox, now time.Time) (frames []string) {
 	for {
-		frame, ok := o.next(now)
+		frame, pooled, ok := o.next(now)
 		if !ok {
 			return frames
 		}
 		frames = append(frames, string(frame))
+		pooled.Release()
 	}
 }
 
 func TestControlLeavesBeforeData(t *testing.T) {
 	o, now := New(), time.Now()
-	o.Data([]byte("data 1"), now)
-	o.Signal([]byte("signal 1"), now)
-	o.Data([]byte("data 2"), now)
+	o.Data(buf.As([]byte("data 1")), now)
+	o.Signal(buf.As([]byte("signal 1")), now)
+	o.Data(buf.As([]byte("data 2")), now)
 	o.State(Slot{Type: wire.FrameNetmap}, []byte("netmap"))
-	o.Signal([]byte("signal 2"), now)
+	o.Signal(buf.As([]byte("signal 2")), now)
 	require.Equal(t, []string{"netmap", "signal 1", "signal 2", "data 1", "data 2"}, drain(o, now))
 }
 
@@ -43,10 +45,10 @@ func TestNewestStateWinsAndKeepsItsPlace(t *testing.T) {
 func TestDataFloodCannotDisplaceControl(t *testing.T) {
 	o, now := New(), time.Now()
 	o.State(Slot{Type: wire.FrameNetmap}, []byte("netmap"))
-	o.Signal([]byte("signal"), now)
+	o.Signal(buf.As([]byte("signal")), now)
 	packet := make([]byte, 1300)
 	for range 2 * MaxDataBytes / len(packet) {
-		o.Data(packet, now)
+		o.Data(buf.As(packet), now)
 	}
 	frames := drain(o, now)
 	require.Equal(t, []string{"netmap", "signal"}, frames[:2])
@@ -56,13 +58,13 @@ func TestDataFloodCannotDisplaceControl(t *testing.T) {
 func TestStaleFramesAreSkippedStateIsNot(t *testing.T) {
 	o, now := New(), time.Now()
 	o.State(Slot{Type: wire.FrameNetmap}, []byte("netmap"))
-	o.Signal([]byte("signal"), now)
-	o.Data([]byte("old data"), now)
+	o.Signal(buf.As([]byte("signal")), now)
+	o.Data(buf.As([]byte("old data")), now)
 	later := now.Add(MaxDataAge + time.Millisecond)
-	o.Data([]byte("fresh data"), later)
+	o.Data(buf.As([]byte("fresh data")), later)
 	require.Equal(t, []string{"netmap", "signal", "fresh data"}, drain(o, later))
 
-	o.Signal([]byte("old signal"), now)
+	o.Signal(buf.As([]byte("old signal")), now)
 	require.Empty(t, drain(o, now.Add(MaxSignalAge+time.Millisecond)))
 }
 
@@ -70,7 +72,7 @@ func TestTakeBatchesInPriorityOrder(t *testing.T) {
 	o, now := New(), time.Now()
 	packet := make([]byte, 1000)
 	for range 100 {
-		o.Data(packet, now)
+		o.Data(buf.As(packet), now)
 	}
 	o.State(Slot{Type: wire.FrameNetmap}, []byte("netmap"))
 	batch := o.Take(nil, now)
@@ -87,8 +89,8 @@ func TestTakeBatchesInPriorityOrder(t *testing.T) {
 
 func TestReadyFiresOncePerBurst(t *testing.T) {
 	o, now := New(), time.Now()
-	o.Data([]byte("1"), now)
-	o.Data([]byte("2"), now)
+	o.Data(buf.As([]byte("1")), now)
+	o.Data(buf.As([]byte("2")), now)
 	<-o.Ready()
 	select {
 	case <-o.Ready():

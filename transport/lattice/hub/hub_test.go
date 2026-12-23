@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -191,6 +192,32 @@ func TestReconnectDoesNotWaitForTheOldConnectionToClose(t *testing.T) {
 	first.conn.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := wire.ReadFrame(first.reader, wire.MaxHubFrame); err == nil {
 		t.Fatal("replaced session still open")
+	}
+}
+
+// a client may send its first frames in the segment that carries the hello
+func TestFramesBehindTheHelloAreRelayed(t *testing.T) {
+	a, b := wire.NewID(), wire.NewID()
+	f := newFixture(t, map[wire.ID]Client{
+		a: {Address: host("100.100.0.1/32"), Tags: []string{"x"}},
+		b: {Address: host("100.100.0.2/32"), Tags: []string{"x"}},
+	}, []Rule{{From: []string{"x"}, To: []string{"x"}}})
+	cb, _ := f.connect(b)
+	server, client := net.Pipe()
+	t.Cleanup(func() { client.Close() })
+	go f.hub.Serve(context.Background(), server)
+	hello := wire.AppendFrame(nil, wire.FrameHello, wire.SealHello(a, wire.ClientKey(f.master, a)))
+	go client.Write(wire.AppendFrame(hello, wire.FrameRelay, b[:], []byte("early")))
+	go io.Copy(io.Discard, client)
+	for {
+		frame := cb.read()
+		if frame.Type == wire.FrameRelay {
+			from, payload, err := wire.SplitAddressed(frame.Body)
+			if err != nil || from != a || string(payload) != "early" {
+				t.Fatalf("got %q from %s: %v", payload, from, err)
+			}
+			return
+		}
 	}
 }
 

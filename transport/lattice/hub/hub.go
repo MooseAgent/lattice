@@ -88,6 +88,7 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 		return errors.New("first frame is not hello")
 	}
 	id, err := wire.OpenHello(first.Body, h.registry.key)
+	first.Raw.Release()
 	if err != nil {
 		h.reject(conn, "authentication failed")
 		return err
@@ -107,21 +108,27 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 	defer h.logger.InfoContext(ctx, "client ", h.describe(id), " disconnected")
 
 	go h.writeLoop(s)
+	now := time.Now()
 	for {
 		frame, err := wire.ReadFrame(reader, wire.MaxClientFrame)
 		if err != nil {
 			return err
 		}
+		if frame.Arrived {
+			now = time.Now()
+		}
 		switch frame.Type {
 		case wire.FrameRelay, wire.FrameSignal:
-			h.forward(s, frame, time.Now())
+			h.forward(s, frame, now)
+			continue
 		case wire.FrameEndpoints:
 			if len(frame.Body) <= wire.MaxEndpointsSize {
-				h.setEndpoints(s.id, frame.Body)
+				h.setEndpoints(s.id, slices.Clone(frame.Body))
 			}
 		case wire.FramePing:
 			s.out.State(outbox.Slot{Type: wire.FramePong}, wire.AppendFrame(nil, wire.FramePong, frame.Body))
 		}
+		frame.Raw.Release()
 	}
 }
 
@@ -223,13 +230,15 @@ func (h *Hub) peerSession(from *session, to wire.ID) *session {
 	return h.sessions[to]
 }
 
+// forward takes over a frame: on to the client it names, with the sender's
+// ID in place of that client's.
 func (h *Hub) forward(from *session, frame wire.Frame, now time.Time) {
-	to, _, err := wire.SplitAddressed(frame.Body)
-	if err != nil {
-		return
+	var target *session
+	if to, _, err := wire.SplitAddressed(frame.Body); err == nil {
+		target = h.peerSession(from, to)
 	}
-	target := h.peerSession(from, to)
 	if target == nil {
+		frame.Raw.Release()
 		return
 	}
 	copy(frame.Body, from.id[:])

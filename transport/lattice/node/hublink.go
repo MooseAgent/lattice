@@ -28,7 +28,7 @@ const (
 
 type hubHandler interface {
 	hubNetmap(m wire.Netmap)
-	hubRelay(from wire.ID, payload []byte)
+	hubRelay(from wire.ID, payload []byte, now time.Time)
 	hubSignal(from wire.ID, payload []byte)
 	hubEndpoints(from wire.ID, body []byte)
 	hubConnected()
@@ -78,7 +78,7 @@ func (h *hubLink) reset() {
 }
 
 func (h *hubLink) sendRelay(to wire.ID, payload []byte, now time.Time) {
-	h.out.Data(wire.AppendFrame(nil, wire.FrameRelay, to[:], payload), now)
+	h.out.Data(wire.NewFrame(wire.FrameRelay, to[:], payload), now)
 }
 
 func (h *hubLink) sendEndpoints(body []byte) {
@@ -86,7 +86,7 @@ func (h *hubLink) sendEndpoints(body []byte) {
 }
 
 func (h *hubLink) sendSignal(to wire.ID, payload []byte) {
-	h.out.Signal(wire.AppendFrame(nil, wire.FrameSignal, to[:], payload), time.Now())
+	h.out.Signal(wire.NewFrame(wire.FrameSignal, to[:], payload), time.Now())
 }
 
 func (h *hubLink) sendPing() {
@@ -198,41 +198,56 @@ func (h *hubLink) session(ctx context.Context, conn net.Conn) (successor net.Con
 
 func (h *hubLink) readLoop(conn net.Conn) error {
 	reader := bufio.NewReaderSize(conn, wire.ReadBuffer)
+	now := time.Now()
+	conn.SetReadDeadline(now.Add(hubReadTimeout))
 	for {
-		conn.SetReadDeadline(time.Now().Add(hubReadTimeout))
 		frame, err := wire.ReadFrame(reader, wire.MaxHubFrame)
 		if err != nil {
 			return err
 		}
-		h.owed.settle()
-		h.heard.Store(true)
-		switch frame.Type {
-		case wire.FrameReject:
-			return rejectError(frame.Body)
-		case wire.FrameNetmap:
-			var m wire.Netmap
-			if err = json.Unmarshal(frame.Body, &m); err != nil {
-				return E.Cause(err, "decode netmap")
-			}
-			h.handler.hubNetmap(m)
-		case wire.FrameRelay:
-			if from, payload, err := wire.SplitAddressed(frame.Body); err == nil {
-				h.handler.hubRelay(from, payload)
-			}
-		case wire.FrameSignal:
-			if from, payload, err := wire.SplitAddressed(frame.Body); err == nil {
-				h.handler.hubSignal(from, payload)
-			}
-		case wire.FrameEndpoints:
-			if from, body, err := wire.SplitAddressed(frame.Body); err == nil {
-				h.handler.hubEndpoints(from, body)
-			}
-		case wire.FramePong:
-			if len(frame.Body) == 8 {
-				h.sampleRTT(time.Since(time.Unix(0, int64(binary.BigEndian.Uint64(frame.Body)))))
-			}
+		if frame.Arrived {
+			now = time.Now()
+			conn.SetReadDeadline(now.Add(hubReadTimeout))
+			h.owed.settle()
+			h.heard.Store(true)
+		}
+		err = h.handle(frame, now)
+		frame.Raw.Release()
+		if err != nil {
+			return err
 		}
 	}
+}
+
+// handle reads a frame; the frame is gone when it returns.
+func (h *hubLink) handle(frame wire.Frame, now time.Time) error {
+	switch frame.Type {
+	case wire.FrameReject:
+		return rejectError(frame.Body)
+	case wire.FrameNetmap:
+		var m wire.Netmap
+		if err := json.Unmarshal(frame.Body, &m); err != nil {
+			return E.Cause(err, "decode netmap")
+		}
+		h.handler.hubNetmap(m)
+	case wire.FrameRelay:
+		if from, payload, err := wire.SplitAddressed(frame.Body); err == nil {
+			h.handler.hubRelay(from, payload, now)
+		}
+	case wire.FrameSignal:
+		if from, payload, err := wire.SplitAddressed(frame.Body); err == nil {
+			h.handler.hubSignal(from, payload)
+		}
+	case wire.FrameEndpoints:
+		if from, body, err := wire.SplitAddressed(frame.Body); err == nil {
+			h.handler.hubEndpoints(from, body)
+		}
+	case wire.FramePong:
+		if len(frame.Body) == 8 {
+			h.sampleRTT(time.Since(time.Unix(0, int64(binary.BigEndian.Uint64(frame.Body)))))
+		}
+	}
+	return nil
 }
 
 func (h *hubLink) writeLoop(ctx context.Context, conn net.Conn) {
