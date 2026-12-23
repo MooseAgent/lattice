@@ -8,6 +8,7 @@ import (
 
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	E "github.com/sagernet/sing/common/exceptions"
 
 	"github.com/spf13/cobra"
 )
@@ -53,18 +54,21 @@ func generateLatticeClient() error {
 	if latticeMasterKey == "" {
 		latticeMasterKey = os.Getenv("LATTICE_MASTER_KEY")
 	}
+	if latticeMasterKey == "" {
+		return errors.New("no master key: pass --master-key or set LATTICE_MASTER_KEY")
+	}
 	master, err := wire.ParseKey(latticeMasterKey)
 	if err != nil {
-		return err
+		return E.Cause(err, "master key")
 	}
 	if len(latticeAddress) == 0 {
-		return errors.New("missing --address")
+		return errors.New("no address: pass --address, for example 100.100.0.2/32")
 	}
 	var address []netip.Prefix
 	for _, text := range latticeAddress {
 		prefix, err := netip.ParsePrefix(text)
 		if err != nil {
-			return err
+			return E.Cause(err, "address ", text)
 		}
 		address = append(address, prefix)
 	}
