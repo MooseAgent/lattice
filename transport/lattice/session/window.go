@@ -1,7 +1,10 @@
 package session
 
 const (
-	windowWords = 32
+	// Senders seal on several goroutines and each writes its batch whole, so
+	// counters arrive out of order by a few batches. 8128 counters are what a
+	// 10 Gbit/s path carries in 8 ms.
+	windowWords = 128
 	// one word less than stored: the newest word is rarely full
 	windowSize = (windowWords - 1) * 64
 )
