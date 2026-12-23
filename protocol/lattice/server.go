@@ -112,7 +112,7 @@ func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	}
 	go func() {
 		if err := s.transport.Serve(tcpListener); err != nil && !E.IsClosed(err) {
-			s.logger.Error("transport serve error: ", err)
+			s.logger.Error("hub listener stopped: ", err)
 		}
 	}()
 	return nil

@@ -120,7 +120,7 @@ func (pu *puncher) stunReply(id punch.SocketID, src netip.AddrPort, b []byte) {
 	_, stable := pu.agent.Profile().Mapping.(punch.Independent)
 	if last, seen := pu.observed[src]; stable && seen && last != mapped {
 		// same socket, same server, new mapping: another NAT is in front of us now
-		pu.node.logger.Debug("mapped address changed from ", last, " to ", mapped, ", rebinding direct sockets")
+		pu.node.logger.Debug("STUN server ", src, " now sees this node at ", mapped, ", before at ", last, "; reopening direct sockets")
 		pu.node.goroutine(pu.rebind)
 		return
 	}

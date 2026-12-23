@@ -37,8 +37,8 @@ const (
 var probeMagic = [4]byte{'l', 't', 'p', 'b'}
 
 var (
-	errNotProbe = errors.New("punch: not a probe")
-	errType     = errors.New("punch: unknown message type")
+	errNotProbe = errors.New("not a probe")
+	errType     = errors.New("unknown probe type")
 )
 
 func MaybeProbe(b []byte) bool {

@@ -52,7 +52,7 @@ func compile(c Config) (*registry, error) {
 	owners := make(map[netip.Addr]wire.ID)
 	for id, client := range c.Clients {
 		if id.IsZero() {
-			return nil, errors.New("zero client ID")
+			return nil, errors.New("client ID is all zeros")
 		}
 		if other, ok := shorts[id.Short()]; ok {
 			return nil, fmt.Errorf("clients %s and %s share a 32-bit prefix; issue a new ID", id, other)
@@ -66,7 +66,7 @@ func compile(c Config) (*registry, error) {
 		}
 		for _, prefix := range client.Address {
 			if !prefix.IsValid() || prefix.Bits() != prefix.Addr().BitLen() {
-				return nil, fmt.Errorf("client %s: address %s must be a single host prefix", id, prefix)
+				return nil, fmt.Errorf("client %s: address %s must be one host, /32 or /128", id, prefix)
 			}
 			if other, ok := owners[prefix.Addr()]; ok {
 				return nil, fmt.Errorf("clients %s and %s share address %s", id, other, prefix.Addr())
@@ -75,7 +75,7 @@ func compile(c Config) (*registry, error) {
 		}
 		for _, route := range client.Routes {
 			if !route.IsValid() || route.Masked() != route {
-				return nil, fmt.Errorf("client %s: bad route %s", id, route)
+				return nil, fmt.Errorf("client %s: route %s is not a prefix with zero host bits", id, route)
 			}
 		}
 		r.clients[id] = client
@@ -83,7 +83,7 @@ func compile(c Config) (*registry, error) {
 	}
 	for i, rule := range c.ACL {
 		if len(rule.From) == 0 || len(rule.To) == 0 {
-			return nil, fmt.Errorf("acl[%d]: empty from or to", i)
+			return nil, fmt.Errorf("acl[%d]: from and to must each name a tag", i)
 		}
 	}
 	for a, ca := range r.clients {

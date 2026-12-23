@@ -203,7 +203,7 @@ func (e *ClientEndpoint) startDevice(address []netip.Prefix) error {
 
 func (e *ClientEndpoint) SelfUpdated(self wire.Node) {
 	if err := e.startDevice(self.Address); err != nil {
-		e.logger.Error(err)
+		e.logger.Error("apply the address the hub assigned: ", err)
 	}
 }
 
@@ -218,7 +218,7 @@ func (e *ClientEndpoint) Headroom() int { return e.device.FrontHeadroom() }
 func (e *ClientEndpoint) DeliverPackets(packets []*buf.Buffer) {
 	err := e.device.WaitWriteInboundBuffers(packets)
 	if err != nil {
-		e.logger.Debug("deliver packets: ", err)
+		e.logger.Debug("deliver packets to the stack: ", err)
 	}
 }
 
@@ -244,7 +244,7 @@ func (e *ClientEndpoint) waitReady(ctx context.Context) error {
 	case <-e.addrWait:
 		return nil
 	case <-waitCtx.Done():
-		return E.New("lattice: no address yet; set address or wait for the hub")
+		return E.New("no address yet: set address, or wait for the hub to assign one")
 	}
 }
 

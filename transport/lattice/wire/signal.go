@@ -69,7 +69,7 @@ func DecodeSignal(b []byte) (punch.Signal, error) {
 		return punch.Signal{}, err
 	}
 	if in.Attempt < 0 {
-		return punch.Signal{}, errors.New("lattice: bad signal")
+		return punch.Signal{}, errors.New("malformed signal")
 	}
 	return punch.Signal{Attempt: in.Attempt, Reply: in.Reply}, nil
 }
@@ -103,14 +103,14 @@ func DecodeEndpoints(b []byte, now time.Time) (Endpoints, error) {
 		return Endpoints{}, nil
 	}
 	if len(b) > MaxEndpointsSize {
-		return Endpoints{}, errors.New("lattice: endpoints too large")
+		return Endpoints{}, errors.New("endpoint report too large")
 	}
 	var in endpointsJSON
 	if err := json.Unmarshal(b, &in); err != nil {
 		return Endpoints{}, err
 	}
 	if len(in.Candidates) > MaxCandidates {
-		return Endpoints{}, errors.New("lattice: too many candidates")
+		return Endpoints{}, errors.New("endpoint report has too many candidates")
 	}
 	var candidates []punch.Candidate
 	for _, c := range in.Candidates {
@@ -127,7 +127,7 @@ func DecodeEndpoints(b []byte, now time.Time) (Endpoints, error) {
 	case mappingRandom:
 		profile.Mapping = punch.Dependent{Ports: punch.Random{Low: p.Low, Size: p.Size}}
 	default:
-		return Endpoints{}, errors.New("lattice: unknown mapping")
+		return Endpoints{}, errors.New("endpoint report has an unknown NAT mapping type")
 	}
 	if err := profile.Validate(); err != nil {
 		return Endpoints{}, err

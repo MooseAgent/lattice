@@ -38,11 +38,11 @@ func baseTLS(cert tls.Certificate, verify func(ed25519.PublicKey) error) *tls.Co
 		ClientAuth:             tls.RequireAnyClientCert,
 		VerifyConnection: func(state tls.ConnectionState) error {
 			if len(state.PeerCertificates) != 1 {
-				return errors.New("lattice: want exactly one peer certificate")
+				return errors.New("peer sent no certificate, or more than one")
 			}
 			key, ok := state.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
 			if !ok {
-				return errors.New("lattice: peer key is not Ed25519")
+				return errors.New("peer key is not Ed25519")
 			}
 			return verify(key)
 		},

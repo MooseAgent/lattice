@@ -91,21 +91,21 @@ func (c Config) Validate() error {
 	}
 	for _, d := range positive {
 		if d <= 0 {
-			return errors.New("punch: intervals must be positive")
+			return errors.New("intervals must be positive")
 		}
 	}
 	switch {
 	case c.BurstDuration < 0 || c.EscalateAfter < 0 || c.GoodEnough < 0 || c.BirthdayCooldown < 0:
-		return errors.New("punch: durations must not be negative")
+		return errors.New("durations must not be negative")
 	case c.PrimeTTL < 0 || c.PrimeTTL > 255:
-		return errors.New("punch: bad prime TTL")
+		return errors.New("prime TTL out of range")
 	case c.MaxAttempts < 1 || c.PredictLimit < 0 || c.MaxCandidates < 1 || c.MaxQueue < 1:
-		return errors.New("punch: bad limits")
+		return errors.New("limits must be positive")
 	case c.BirthdayEnabled && (c.BirthdaySockets < 1 || c.BirthdayMaxProbes < 1 || c.BirthdayRuns < 1 ||
 		!(c.BirthdayTarget > 0 && c.BirthdayTarget < 1)):
-		return errors.New("punch: bad birthday budget")
+		return errors.New("birthday budget out of range")
 	case c.MaxProbeSize < MinProbeLen || c.MaxProbeSize > MaxProbeLen:
-		return errors.New("punch: probe size too large")
+		return errors.New("probe size out of range")
 	}
 	return c.Classify.validate()
 }

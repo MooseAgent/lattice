@@ -76,24 +76,24 @@ func (p Profile) Validate() error {
 		switch a := m.Ports.(type) {
 		case Sequential:
 			if a.Last < dynamicPortLow || !(a.Rate >= 0 && a.Rate <= maxRate) {
-				return errors.New("bad sequential allocation")
+				return errors.New("sequential port allocation out of range")
 			}
 		case Random:
 			if a.Low < dynamicPortLow || a.Size <= 0 || a.High() > dynamicPortHigh ||
 				a != FullRange && (a.Size&(a.Size-1) != 0 || int(a.Low)%a.Size != 0) {
-				return errors.New("bad random allocation")
+				return errors.New("random port allocation out of range")
 			}
 		default:
 			return errors.New("dependent mapping without allocation")
 		}
 	default:
-		return errors.New("unknown mapping")
+		return errors.New("unknown mapping type")
 	}
 	if !p.OutsideIP.IsValid() || !p.OutsideIP.Is4() {
 		return errors.New("mapping without IPv4 outside IP")
 	}
 	if p.Filtering > FilterAddressPortDependent || p.Lifetime < 0 {
-		return errors.New("bad filtering or lifetime")
+		return errors.New("filtering or lifetime out of range")
 	}
 	return nil
 }
@@ -136,7 +136,7 @@ func DefaultClassifyConfig() ClassifyConfig {
 func (c ClassifyConfig) validate() error {
 	pow2 := func(n int) bool { return n > 0 && n&(n-1) == 0 }
 	if c.SequentialGap < 1 || !pow2(c.MinBlock) || !pow2(c.MaxBlock) || c.MinBlock > c.MaxBlock || c.MaxBlock > 32768 {
-		return errors.New("bad classify config")
+		return errors.New("classify settings out of range")
 	}
 	return nil
 }

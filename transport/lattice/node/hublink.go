@@ -107,7 +107,7 @@ func (h *hubLink) run(ctx context.Context) {
 			return
 		}
 		if conn = successor; conn != nil {
-			h.node.logger.Debug("hub connection replaced after silence")
+			h.node.logger.Debug("switched to a standby hub connection after silence")
 			continue
 		}
 		if time.Since(started) > hubStableSession {
@@ -126,7 +126,7 @@ func (h *hubLink) run(ctx context.Context) {
 			backoff = 0
 		default:
 		}
-		h.node.logger.Warn("hub connection: ", err, "; retrying in ", backoff)
+		h.node.logger.Warn("hub connection failed: ", err, "; retrying in ", backoff)
 		select {
 		case <-time.After(backoff):
 		case <-h.kick:

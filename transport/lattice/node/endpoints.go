@@ -70,7 +70,7 @@ func (pu *puncher) lastReport() []byte {
 func (pu *puncher) endpoints(from wire.ID, body []byte, inTunnel bool) {
 	e, err := wire.DecodeEndpoints(body, time.Now())
 	if err != nil {
-		pu.node.logger.Debug("bad endpoints from ", from, ": ", err)
+		pu.node.logger.Debug("ignored endpoint report from ", from, ": ", err)
 		return
 	}
 	pu.access.Lock()

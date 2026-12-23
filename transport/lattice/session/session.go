@@ -35,9 +35,9 @@ const (
 )
 
 var (
-	errShort  = errors.New("session: short packet")
-	errReplay = errors.New("session: packet replayed or too old")
-	errRange  = errors.New("session: key range out of reach")
+	errShort  = errors.New("packet too short")
+	errReplay = errors.New("packet replayed or too old")
+	errRange  = errors.New("packet counter too far ahead")
 )
 
 // Exporter is tls.ConnectionState.ExportKeyingMaterial of the handshake.

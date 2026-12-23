@@ -24,11 +24,11 @@ func NewID() ID {
 func ParseID(s string) (ID, error) {
 	var id ID
 	if len(s) != idTextLen || strings.ToLower(s) != s {
-		return id, errors.New("lattice: ID must be 32 lowercase base32 characters")
+		return id, errors.New("ID must be 32 lowercase base32 characters")
 	}
 	n, err := idEncoding.Decode(id[:], []byte(strings.ToUpper(s)))
 	if err != nil || n != len(id) {
-		return ID{}, errors.New("lattice: bad ID encoding")
+		return ID{}, errors.New("ID is not valid base32")
 	}
 	return id, nil
 }

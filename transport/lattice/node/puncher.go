@@ -117,7 +117,7 @@ func (pu *puncher) rebuild() error {
 	main, err := pu.openSocketLocked(pu.listenPort)
 	pu.stale = err != nil
 	if err != nil {
-		return E.Cause(err, "listen direct UDP")
+		return E.Cause(err, "open direct UDP socket")
 	}
 	if addr, ok := main.conn.LocalAddr().(*net.UDPAddr); ok {
 		pu.mainPort = uint16(addr.Port)
@@ -208,7 +208,7 @@ func (pu *puncher) readLoop(s *socket) {
 	pu.access.Lock()
 	defer pu.access.Unlock()
 	if !pu.closed && pu.sockets[s.id] == s {
-		n.logger.Debug("read direct UDP: ", err)
+		n.logger.Debug("direct UDP socket stopped reading: ", err)
 		pu.stale = true
 	}
 }
@@ -320,7 +320,7 @@ func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 		info := p.info.Load()
 		e, err := wire.DecodeEndpoints(info.Endpoints, now)
 		if err != nil {
-			pu.node.logger.Debug("bad endpoints for ", describe(info.Node), ": ", err)
+			pu.node.logger.Debug("ignored endpoints of ", describe(info.Node), " from the hub: ", err)
 		}
 		pu.setRemoteLocked(p.id.Short(), e, false)
 	}
@@ -337,7 +337,7 @@ func (pu *puncher) netmapUpdated(m wire.Netmap, removed []*peer) {
 
 func (pu *puncher) rebind() {
 	if err := pu.rebuild(); err != nil {
-		pu.node.logger.Warn("rebind direct UDP: ", err)
+		pu.node.logger.Warn("reopen direct UDP socket: ", err, "; peers stay on relay until it opens")
 	}
 	pu.refreshNow()
 }
@@ -389,7 +389,7 @@ func (pu *puncher) signal(from wire.ID, payload []byte) {
 	now := time.Now()
 	s, err := wire.DecodeSignal(payload)
 	if err != nil {
-		pu.node.logger.Debug("bad signal from ", from, ": ", err)
+		pu.node.logger.Debug("ignored signal from ", from, ": ", err)
 		return
 	}
 	pu.access.Lock()
@@ -425,7 +425,7 @@ func (pu *puncher) OpenSockets(count int) []punch.SocketID {
 	for range count {
 		s, err := pu.openSocketLocked(0)
 		if err != nil {
-			pu.node.logger.Debug("open birthday socket: ", err)
+			pu.node.logger.Debug("open extra direct UDP socket: ", err)
 			break
 		}
 		ids = append(ids, s.id)
@@ -444,7 +444,7 @@ func (pu *puncher) CloseSocket(id punch.SocketID) {
 func (pu *puncher) PathChanged(short uint32, path punch.Path) {
 	if p, ok := pu.byShort[short]; ok {
 		if path.Valid() {
-			pu.node.logger.Debug("direct path to ", describe(p.info.Load().Node), ": ", path.Addr, " rtt ", path.RTT)
+			pu.node.logger.Debug("found a path to ", describe(p.info.Load().Node), " at ", path.Addr, ", RTT ", path.RTT)
 		}
 		p.pathChanged(path)
 	}

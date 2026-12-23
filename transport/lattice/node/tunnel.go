@@ -61,7 +61,7 @@ func (n *Node) newTunnel(p *peer, conn *quic.Conn, dialer wire.ID, s *socket, ad
 	t := &tunnel{peer: p, conn: conn, session: keys, dialer: dialer}
 	t.via.Store(newVia(s, addr))
 	if !n.tunnels.add(t) {
-		return nil, E.New("session index in use")
+		return nil, E.New("session index already in use")
 	}
 	return t, nil
 }
@@ -219,7 +219,7 @@ func (n *Node) open(s *socket, src netip.AddrPort, index uint32, datagram *buf.B
 	if p.direct.Load() == t {
 		if v := t.via.Load(); newest && (v.socket != s || v.addr != src) {
 			t.via.Store(newVia(s, src))
-			n.logger.Debug(p.name(), " moved to ", src)
+			n.logger.Debug(p.name(), " now sends from ", src, "; the direct path follows")
 			n.punch.adopt(p, t)
 		}
 		p.owed.settle()

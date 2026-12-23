@@ -8,7 +8,7 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-var errAuth = errors.New("lattice: authentication failed")
+var errAuth = errors.New("authentication failed")
 
 var helloLabel = []byte("lattice hello v1")
 

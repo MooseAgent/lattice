@@ -46,7 +46,7 @@ func ReadFrame(r *bufio.Reader) (Frame, error) {
 		return Frame{}, err
 	}
 	if n > MaxFrameSize {
-		return Frame{}, errors.New("lattice: frame too large")
+		return Frame{}, errors.New("frame too large")
 	}
 	raw := make([]byte, 0, 1+binary.MaxVarintLen32+int(n))
 	raw = binary.AppendUvarint(append(raw, t), n)
@@ -76,7 +76,7 @@ func AppendFrame(dst []byte, t FrameType, parts ...[]byte) []byte {
 func SplitAddressed(body []byte) (ID, []byte, error) {
 	var id ID
 	if len(body) < len(id) {
-		return id, nil, errors.New("lattice: short addressed frame")
+		return id, nil, errors.New("frame too short for a peer ID")
 	}
 	copy(id[:], body)
 	return id, body[len(id):], nil

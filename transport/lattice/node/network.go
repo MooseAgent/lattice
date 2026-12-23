@@ -40,7 +40,7 @@ func (n *Node) NetworkChanged() {
 		if remote == nil || last == nil || routeSource(*remote) == *last {
 			continue
 		}
-		n.logger.Debug("local address toward the hub changed, rebinding")
+		n.logger.Debug("local address toward the hub changed; reopening direct sockets")
 		n.Rebind()
 	}
 }

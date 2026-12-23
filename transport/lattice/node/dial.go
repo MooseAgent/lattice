@@ -68,7 +68,7 @@ func (p *peer) dial(ctx context.Context, a *attempt, speculative bool) {
 	}
 	p.access.Unlock()
 	if err != nil && n.ctx.Err() == nil {
-		n.logger.Debug("dial ", p.name(), " direct at ", a.path.Addr, ": ", err)
+		n.logger.Debug("direct handshake with ", p.name(), " at ", a.path.Addr, " failed: ", err)
 	}
 }
 
@@ -109,7 +109,7 @@ func (p *peer) install(t *tunnel) {
 	if old != nil {
 		n.linger(old)
 	}
-	n.logger.Debug("direct tunnel to ", p.name(), " up via ", addr)
+	n.logger.Info("direct path to ", p.name(), " up at ", addr)
 	n.punch.adopt(p, t)
 	n.goroutine(func() { p.controlLoop(t) })
 	if report := n.punch.lastReport(); t.dialer == n.id {
@@ -146,7 +146,7 @@ func (n *Node) clientTLS(p *peer) *tls.Config {
 	expected := p.info.Load().PublicKey
 	config := baseTLS(n.cert, func(key ed25519.PublicKey) error {
 		if !key.Equal(expected) {
-			return errors.New("lattice: peer key does not match netmap")
+			return errors.New("peer key does not match the netmap")
 		}
 		return nil
 	})

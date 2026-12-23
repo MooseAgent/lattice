@@ -87,7 +87,7 @@ type Node struct {
 
 func New(options Options) (*Node, error) {
 	if options.ID.IsZero() || options.DialHub == nil || options.Handler == nil {
-		return nil, errors.New("lattice: missing ID, hub dialer or handler")
+		return nil, errors.New("missing ID, hub dialer or handler")
 	}
 	cert, err := nodeCertificate(wire.NodeKey(options.Key))
 	if err != nil {
@@ -110,7 +110,7 @@ func New(options Options) (*Node, error) {
 	}
 	n.serverTLS = baseTLS(cert, func(key ed25519.PublicKey) error {
 		if n.peerByKey(key) == nil {
-			return errors.New("lattice: unknown peer key")
+			return errors.New("peer key is not in the netmap")
 		}
 		return nil
 	})
@@ -139,7 +139,7 @@ func New(options Options) (*Node, error) {
 func (n *Node) Start() error {
 	if n.punch != nil {
 		if !session.Accelerated() {
-			n.logger.Warn("this CPU has no AES instructions: direct paths will be slow")
+			n.logger.Warn("this CPU lacks AES instructions, so direct paths encrypt in software: slower, and not in constant time")
 		}
 		if err := n.punch.start(); err != nil {
 			return err
@@ -279,14 +279,14 @@ func (n *Node) resolveExit() *peer {
 			continue
 		}
 		if !slices.ContainsFunc(info.Routes, func(r netip.Prefix) bool { return r.Bits() == 0 }) {
-			n.logger.Warn("exit node ", n.exit, " advertises no default route")
+			n.logger.Warn("exit node ", n.exit, " advertises no default route, so it carries only traffic to its own addresses and routes")
 		}
 		if !byID && n.exitPeer != p {
-			n.logger.Info("exit node ", n.exit, " is ", info.ID, "; use the ID in exit_node to skip the netmap wait")
+			n.logger.Info("exit node ", n.exit, " has ID ", info.ID, "; with the ID in exit_node, the first packets need not wait for the netmap")
 		}
 		return p
 	}
-	n.logger.Warn("exit node ", n.exit, " is not a peer this client may dial")
+	n.logger.Warn("exit node ", n.exit, " is not a peer this client may dial; check its name or ID and the hub's acl")
 	return nil
 }
 

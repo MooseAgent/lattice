@@ -74,8 +74,8 @@ func (p *peer) send(packets []*buf.Buffer, now time.Time) {
 	for _, packet := range packets {
 		large := packet.Len() > maxDirectIP
 		if large && t != nil && p.oversized.CompareAndSwap(false, true) {
-			p.node.logger.Warn("packet of ", packet.Len(), " bytes to ", p.name(), " exceeds the direct path's ",
-				maxDirectIP, "; such packets go by relay, consider a lower mtu")
+			p.node.logger.Warn("a ", packet.Len(), "-byte packet to ", p.name(), " is larger than a direct path carries (",
+				maxDirectIP, " bytes); packets of this size go by relay. Set mtu to ", maxDirectIP, " or less to keep them direct")
 		}
 		if hedge || large {
 			p.node.hub.sendRelay(p.id, packet.Bytes(), now)
@@ -131,7 +131,7 @@ func (p *peer) drop(t *tunnel) {
 		p.lastUp = time.Now()
 		p.access.Unlock()
 		p.suspect.Store(false)
-		p.node.logger.Debug("direct tunnel to ", p.name(), " closed")
+		p.node.logger.Info("direct path to ", p.name(), " closed; its packets go by relay")
 	}
 	p.node.discard(t)
 }

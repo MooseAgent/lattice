@@ -25,7 +25,7 @@ func ParseKey(s string) (Key, error) {
 	var k Key
 	b, err := base64.StdEncoding.DecodeString(s)
 	if err != nil || len(b) != KeySize {
-		return k, errors.New("lattice: key must be 32 bytes of standard base64")
+		return k, errors.New("key must be 32 bytes in standard base64")
 	}
 	copy(k[:], b)
 	return k, nil
