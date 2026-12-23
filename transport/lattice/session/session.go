@@ -1,21 +1,29 @@
 // Package session protects the IP packets two nodes exchange on a direct
 // path. One handshake yields one session. The handshake's exporter gives it
-// two indexes, which name it on the wire, and every key it will ever need,
-// so a session rekeys without another message.
+// two indexes, which name it on the wire, and one key for each direction.
 //
-// packet: kind | index[4] | counter[8] | AES-256-GCM(IP packet) | tag[16]
+// packet: kind | index[4] | counter[8] | sealed IP packet | tag[16]
 //
-// The whole header is authenticated. Index and counter together are the nonce.
+// A packet is sealed with XAES-256-GCM under the 24-byte nonce
+//
+//	range[12] | index[4] | counter[8]
+//
+// where range is counter >> rangeBits. The packet carries the second half,
+// which is the deterministic IV of NIST SP 800-38D: a field for the context
+// and a counter. The first half selects the AES-256-GCM key, so a session
+// changes keys every 2^rangeBits packets without a message, and keeps the
+// key of a range for all its packets. The whole header is authenticated.
 package session
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"runtime"
 	"sync"
 	"sync/atomic"
+
+	"github.com/sagernet/sing-box/transport/lattice/xaes"
 
 	"golang.org/x/sys/cpu"
 )
@@ -27,17 +35,20 @@ const (
 	Tag      = 16
 	Overhead = Header + Tag
 
-	// a key seals 2^24 packets. AES-GCM allows 2^28 of this size (RFC 9001, B.1).
-	rangeBits = 24
+	// A derived key seals 2^13 packets. Fewer per key is safer, and a range no
+	// shorter than the replay window lets a receiver do with two keys.
+	rangeBits = 13
 
 	indexLabel = "lattice data index"
 	keyLabel   = "lattice data key"
 )
 
+// a packet inside the window is in the newest range or the one before
+const _ = uint(1<<rangeBits - windowSize)
+
 var (
 	errShort  = errors.New("packet too short")
 	errReplay = errors.New("packet replayed or too old")
-	errRange  = errors.New("packet counter too far ahead")
 )
 
 // Exporter is tls.ConnectionState.ExportKeyingMaterial of the handshake.
@@ -56,15 +67,20 @@ func New(export Exporter, dialer bool) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	// the dialer's key to seal with, then the acceptor's
+	both, err := export(keyLabel, nil, 2*xaes.KeySize)
+	if err != nil {
+		return nil, err
+	}
 	s := &Session{
 		local:  binary.BigEndian.Uint32(indexes),
 		remote: binary.BigEndian.Uint32(indexes[4:]),
-		out:    sender{keys: keys{export: export, direction: 0}},
-		in:     receiver{keys: keys{export: export, direction: 1}},
+		out:    sender{keys: keys{xaes.New([xaes.KeySize]byte(both))}},
+		in:     receiver{keys: keys{xaes.New([xaes.KeySize]byte(both[xaes.KeySize:]))}},
 	}
 	if !dialer {
 		s.local, s.remote = s.remote, s.local
-		s.out.direction, s.in.direction = 1, 0
+		s.out.keys, s.in.keys = s.in.keys, s.out.keys
 	}
 	return s, nil
 }
@@ -82,18 +98,13 @@ func Index(datagram []byte) (uint32, bool) {
 
 // Seal turns room laid out as header | IP packet | tag into a datagram, in
 // place. The caller leaves the first Header and the last Tag bytes free.
-func (s *Session) Seal(datagram []byte) error {
+func (s *Session) Seal(datagram []byte) {
 	counter := s.out.counter.Add(1) - 1
-	aead, err := s.out.key(counter >> rangeBits)
-	if err != nil {
-		return err
-	}
 	head, packet := datagram[:Header], datagram[Header:len(datagram)-Tag]
 	head[0] = Kind
 	binary.BigEndian.PutUint32(head[1:], s.remote)
 	binary.BigEndian.PutUint64(head[5:], counter)
-	aead.Seal(packet[:0], head[1:], packet, head)
-	return nil
+	s.out.key(counter>>rangeBits).Seal(packet[:0], head[1:], packet, head)
 }
 
 // Open decrypts a datagram in place and returns the IP packet within it.
@@ -104,44 +115,31 @@ func (s *Session) Open(datagram []byte) (packet []byte, newest bool, err error) 
 		return nil, false, errShort
 	}
 	counter := binary.BigEndian.Uint64(datagram[5:])
-	aead, err := s.in.key(counter)
+	key, err := s.in.key(counter)
 	if err != nil {
 		return nil, false, err
 	}
 	head, sealed := datagram[:Header], datagram[Header:]
-	packet, err = aead.Open(sealed[:0], head[1:], sealed, head)
+	packet, err = key.aead.Open(sealed[:0], head[1:], sealed, head)
 	if err != nil {
 		return nil, false, err
 	}
-	newest, err = s.in.accept(counter)
+	newest, err = s.in.accept(counter, key)
 	return packet, newest, err
 }
 
-type keys struct {
-	export    Exporter
-	direction byte
-}
+// keys holds one direction's XAES-256-GCM key.
+type keys struct{ main *xaes.Key }
 
 type ranged struct {
 	number uint64
 	aead   cipher.AEAD
 }
 
-func (k keys) derive(number uint64) (*ranged, error) {
-	context := binary.BigEndian.AppendUint64([]byte{k.direction}, number)
-	key, err := k.export(keyLabel, context, 32)
-	if err != nil {
-		return nil, err
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	return &ranged{number: number, aead: aead}, nil
+func (k keys) derive(number uint64) *ranged {
+	var context [xaes.NonceSize / 2]byte
+	binary.BigEndian.PutUint64(context[4:], number)
+	return &ranged{number: number, aead: k.main.Derive(context)}
 }
 
 type sender struct {
@@ -150,57 +148,51 @@ type sender struct {
 	current atomic.Pointer[ranged]
 }
 
-func (s *sender) key(number uint64) (cipher.AEAD, error) {
-	if current := s.current.Load(); current != nil && current.number == number {
-		return current.aead, nil
+// current only moves forward: a packet numbered before a range's end and
+// sealed after it derives its key for itself.
+func (s *sender) key(number uint64) cipher.AEAD {
+	current := s.current.Load()
+	if current != nil && current.number == number {
+		return current.aead
 	}
-	derived, err := s.derive(number)
-	if err != nil {
-		return nil, err
+	derived := s.derive(number)
+	if current == nil || number > current.number {
+		s.current.Store(derived)
 	}
-	s.current.Store(derived)
-	return derived.aead, nil
+	return derived.aead
 }
 
 type receiver struct {
 	keys
 	access sync.Mutex
 	window window
-	// the newest range seen and its two neighbours
-	ranges [3]*ranged
+	// the ranges the window spans
+	ranges [2]*ranged
 }
 
-// key refuses packets the window would, before any work is spent on them,
-// and ranges beyond the next: a sender cannot skip one, and each costs a
-// derivation.
-func (r *receiver) key(counter uint64) (cipher.AEAD, error) {
+// key refuses packets the window would, before any work is spent on them.
+// It keeps nothing: only a packet that opens changes the receiver.
+func (r *receiver) key(counter uint64) (*ranged, error) {
 	number := counter >> rangeBits
 	r.access.Lock()
-	defer r.access.Unlock()
-	if !r.window.fresh(counter) {
+	fresh, kept := r.window.fresh(counter), r.ranges[number%uint64(len(r.ranges))]
+	r.access.Unlock()
+	if !fresh {
 		return nil, errReplay
 	}
-	slot := &r.ranges[number%uint64(len(r.ranges))]
-	if *slot != nil && (*slot).number == number {
-		return (*slot).aead, nil
+	if kept != nil && kept.number == number {
+		return kept, nil
 	}
-	if newest := r.window.next >> rangeBits; number > newest+1 {
-		return nil, errRange
-	}
-	derived, err := r.derive(number)
-	if err != nil {
-		return nil, err
-	}
-	*slot = derived
-	return derived.aead, nil
+	return r.derive(number), nil
 }
 
-func (r *receiver) accept(counter uint64) (newest bool, err error) {
+func (r *receiver) accept(counter uint64, key *ranged) (newest bool, err error) {
 	r.access.Lock()
 	defer r.access.Unlock()
 	if !r.window.fresh(counter) {
 		return false, errReplay
 	}
+	r.ranges[key.number%uint64(len(r.ranges))] = key
 	return r.window.mark(counter), nil
 }
 

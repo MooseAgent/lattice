@@ -2,10 +2,13 @@ package session
 
 import (
 	"bytes"
-	"crypto/sha256"
+	"crypto/sha3"
 	"encoding/binary"
 	"math/rand/v2"
+	"sync"
 	"testing"
+
+	"github.com/sagernet/sing-box/transport/lattice/xaes"
 
 	"github.com/stretchr/testify/require"
 )
@@ -13,8 +16,7 @@ import (
 // exporter stands in for a TLS handshake: same secret, same output.
 func exporter(secret string) Exporter {
 	return func(label string, context []byte, length int) ([]byte, error) {
-		sum := sha256.Sum256([]byte(secret + "|" + label + "|" + string(context)))
-		return sum[:length], nil
+		return sha3.SumSHAKE256([]byte(secret+"|"+label+"|"+string(context)), length), nil
 	}
 }
 
@@ -29,7 +31,7 @@ func pair(t testing.TB, secret string) (dialer, acceptor *Session) {
 func seal(t testing.TB, s *Session, packet string) []byte {
 	datagram := make([]byte, Header+len(packet)+Tag)
 	copy(datagram[Header:], packet)
-	require.NoError(t, s.Seal(datagram))
+	s.Seal(datagram)
 	return datagram
 }
 
@@ -136,8 +138,6 @@ func TestKeysChangeAcrossARangeUnnoticed(t *testing.T) {
 	for i := range 4 {
 		datagrams = append(datagrams, seal(t, dialer, string(rune('a'+i))))
 	}
-	before, after := dialer.out.keys.mustDerive(t, 0), dialer.out.keys.mustDerive(t, 1)
-	require.NotEqual(t, before, after, "ranges must not share a key")
 	// reordered across the edge
 	for _, i := range []int{2, 0, 3, 1} {
 		packet, _, err := open(acceptor, datagrams[i])
@@ -146,23 +146,78 @@ func TestKeysChangeAcrossARangeUnnoticed(t *testing.T) {
 	}
 }
 
-func (k keys) mustDerive(t testing.TB, number uint64) []byte {
-	key, err := k.export(keyLabel, binary.BigEndian.AppendUint64([]byte{k.direction}, number), 32)
+// what a session sends is XAES-256-GCM as specified, whole nonce and all:
+// nothing but the specification is needed to open it.
+func TestAPacketIsXAES256GCM(t *testing.T) {
+	export := exporter("a")
+	dialer, acceptor := pair(t, "a")
+	both, err := export(keyLabel, nil, 2*xaes.KeySize)
 	require.NoError(t, err)
-	return key
+	for _, direction := range []struct {
+		from *Session
+		key  []byte
+	}{{dialer, both[:xaes.KeySize]}, {acceptor, both[xaes.KeySize:]}} {
+		for _, counter := range []uint64{0, 1<<rangeBits - 1, 1 << rangeBits, 5<<rangeBits + 3, 1<<40 + 7} {
+			direction.from.out.counter.Store(counter)
+			datagram := seal(t, direction.from, "packet")
+			head := datagram[:Header]
+			require.Equal(t, counter, binary.BigEndian.Uint64(head[5:]))
+			nonce := binary.BigEndian.AppendUint64(make([]byte, 4, xaes.NonceSize), counter>>rangeBits)
+			nonce = append(nonce, head[1:]...)
+			packet, err := xaes.New([xaes.KeySize]byte(direction.key)).Open(nil, nonce, datagram[Header:], head)
+			require.NoError(t, err, "counter %d", counter)
+			require.Equal(t, "packet", string(packet))
+		}
+	}
 }
 
-func TestDirectionsDoNotShareAKey(t *testing.T) {
+// several goroutines seal across range edges, each choosing its key as it
+// goes: every packet is under the key of its own range.
+func TestConcurrentSealersCrossRanges(t *testing.T) {
 	dialer, acceptor := pair(t, "a")
-	require.NotEqual(t, dialer.out.keys.mustDerive(t, 0), acceptor.out.keys.mustDerive(t, 0))
-	require.Equal(t, dialer.out.keys.mustDerive(t, 0), acceptor.in.keys.mustDerive(t, 0))
+	const sealers, each = 4, 3 << rangeBits / 4
+	datagrams := make([][]byte, sealers*each)
+	var group sync.WaitGroup
+	for range sealers {
+		group.Go(func() {
+			for range each {
+				datagram := seal(t, dialer, "packet")
+				datagrams[binary.BigEndian.Uint64(datagram[5:])] = datagram
+			}
+		})
+	}
+	group.Wait()
+	for counter, datagram := range datagrams {
+		_, _, err := open(acceptor, datagram)
+		require.NoError(t, err, "counter %d", counter)
+	}
 }
 
-func TestARangeCannotBeSkipped(t *testing.T) {
+// a burst of loss longer than a range, as a path that was down leaves
+func TestTheSessionOutlivesLostRanges(t *testing.T) {
 	dialer, acceptor := pair(t, "a")
-	dialer.out.counter.Store(2 << rangeBits)
-	_, _, err := open(acceptor, seal(t, dialer, "far"))
-	require.ErrorIs(t, err, errRange)
+	for _, counter := range []uint64{0, 2<<rangeBits + 5, 1 << 40} {
+		dialer.out.counter.Store(counter)
+		packet, newest, err := open(acceptor, seal(t, dialer, "packet"))
+		require.NoError(t, err, "counter %d", counter)
+		require.True(t, newest && packet == "packet")
+	}
+}
+
+// a forged packet costs its own check and changes nothing the receiver keeps
+func TestAForgedPacketLeavesTheKeysAlone(t *testing.T) {
+	dialer, acceptor := pair(t, "a")
+	_, _, err := open(acceptor, seal(t, dialer, "real"))
+	require.NoError(t, err)
+	kept := acceptor.in.ranges
+	for _, counter := range []uint64{7, 1 << rangeBits, 2 << rangeBits, 1 << 50} {
+		forged := seal(t, dialer, "forged")
+		binary.BigEndian.PutUint64(forged[5:], counter)
+		_, _, err = open(acceptor, forged)
+		require.Error(t, err)
+	}
+	require.Equal(t, kept, acceptor.in.ranges)
+	require.Equal(t, uint64(1), acceptor.in.window.next)
 }
 
 func TestDataPacketsAreNeverQUIC(t *testing.T) {
@@ -213,9 +268,7 @@ func BenchmarkSealOpen(b *testing.B) {
 	datagram := make([]byte, Header+1280+Tag)
 	b.SetBytes(1280)
 	for b.Loop() {
-		if err := dialer.Seal(datagram); err != nil {
-			b.Fatal(err)
-		}
+		dialer.Seal(datagram)
 		if _, _, err := acceptor.Open(datagram); err != nil {
 			b.Fatal(err)
 		}

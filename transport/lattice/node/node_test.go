@@ -380,9 +380,7 @@ func TestOnlyTheNewestPacketMovesTheTunnel(t *testing.T) {
 	late := make([]byte, session.Header, 256)
 	late = append(late, udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "late")...)
 	late = late[:len(late)+session.Tag]
-	if err := out.session.Seal(late); err != nil {
-		t.Fatal(err)
-	}
+	out.session.Seal(late)
 	out.send(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "newer")), time.Now())
 	elsewhere, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {

@@ -108,10 +108,7 @@ func (t *tunnel) send(packets []*buf.Buffer, now time.Time) bool {
 		packets[i] = packet
 		packet.ExtendHeader(session.Header)
 		packet.Extend(session.Tag)
-		if t.session.Seal(packet.Bytes()) != nil {
-			buf.ReleaseMulti(packets)
-			return false
-		}
+		t.session.Seal(packet.Bytes())
 	}
 	v := t.via.Load()
 	t.sent.set(now)
