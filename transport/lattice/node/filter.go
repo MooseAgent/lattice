@@ -10,7 +10,8 @@ import (
 const (
 	flowTimeoutTCP   = 10 * time.Minute
 	flowTimeoutOther = 2 * time.Minute
-	maxFlows         = 1 << 16
+	// as many as Linux tracks by default; about 40 MB when full
+	maxFlows = 1 << 18
 )
 
 type flow struct {
@@ -38,11 +39,10 @@ func flowTimeout(proto uint8) time.Duration {
 func (t *flowTable) open(k flowKey, peer wire.ID, now time.Time) {
 	t.access.Lock()
 	defer t.access.Unlock()
+	// full: the next sweep makes room. Sweeping here would cost every packet
+	// of a new flow a pass over the table.
 	if _, ok := t.flows[k]; !ok && len(t.flows) >= maxFlows {
-		t.sweepLocked(now)
-		if len(t.flows) >= maxFlows {
-			return
-		}
+		return
 	}
 	t.flows[k] = flow{peer: peer, seen: now}
 }
@@ -61,10 +61,6 @@ func (t *flowTable) replyTo(k flowKey, peer wire.ID, now time.Time) bool {
 func (t *flowTable) sweep(now time.Time) {
 	t.access.Lock()
 	defer t.access.Unlock()
-	t.sweepLocked(now)
-}
-
-func (t *flowTable) sweepLocked(now time.Time) {
 	for k, f := range t.flows {
 		if now.Sub(f.seen) > flowTimeout(k.proto) {
 			delete(t.flows, k)
