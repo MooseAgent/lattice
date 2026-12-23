@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"net"
 	"net/netip"
@@ -290,6 +291,14 @@ func TestSessionOutlivesRebind(t *testing.T) {
 	})
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("redial took %v", elapsed)
+	}
+}
+
+func TestDirectKeysComeFromAHybridKeyExchange(t *testing.T) {
+	m, laptop, _, _ := directPair(t)
+	state := laptop.peerByID(m.ids["server"]).direct.Load().conn.ConnectionState().TLS
+	if state.Version != tls.VersionTLS13 || state.CurveID != tls.X25519MLKEM768 {
+		t.Fatalf("TLS %x with key exchange %v", state.Version, state.CurveID)
 	}
 }
 
