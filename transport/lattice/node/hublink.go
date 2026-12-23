@@ -102,7 +102,7 @@ func (h *hubLink) run(ctx context.Context) {
 		successor, err := h.session(ctx, conn)
 		if ctx.Err() != nil {
 			if successor != nil {
-				abort(successor)
+				wire.Abort(successor)
 			}
 			return
 		}
@@ -124,9 +124,10 @@ func (h *hubLink) run(ctx context.Context) {
 		select {
 		case <-h.kick:
 			backoff = 0
+			h.node.logger.Debug("hub connection reset; connecting again")
 		default:
+			h.node.logger.Warn("hub connection failed: ", err, "; retrying in ", backoff)
 		}
-		h.node.logger.Warn("hub connection failed: ", err, "; retrying in ", backoff)
 		select {
 		case <-time.After(backoff):
 		case <-h.kick:
@@ -150,7 +151,7 @@ func (h *hubLink) open(ctx context.Context) (net.Conn, error) {
 
 // after the hello the hub sends to this connection only.
 func (h *hubLink) hello(conn net.Conn) error {
-	stop := time.AfterFunc(hubDialTimeout, func() { abort(conn) })
+	stop := time.AfterFunc(hubDialTimeout, func() { wire.Abort(conn) })
 	_, err := conn.Write(wire.AppendFrame(nil, wire.FrameHello, wire.SealHello(h.node.id, h.node.key)))
 	if !stop.Stop() && err == nil {
 		err = context.DeadlineExceeded
@@ -169,12 +170,12 @@ func (h *hubLink) session(ctx context.Context, conn net.Conn) (successor net.Con
 			return nil, err
 		}
 		if err = h.hello(conn); err != nil {
-			abort(conn)
+			wire.Abort(conn)
 			return nil, E.Cause(err, "hello")
 		}
 	}
-	defer abort(conn)
-	context.AfterFunc(ctx, func() { abort(conn) })
+	defer wire.Abort(conn)
+	context.AfterFunc(ctx, func() { wire.Abort(conn) })
 	if remote, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
 		h.remote.Store(new(remote.AddrPort()))
 		h.node.noteEgress()
@@ -252,7 +253,7 @@ func (h *hubLink) writeLoop(ctx context.Context, conn net.Conn) {
 			_, err = conn.Write(batch)
 		}
 		if err != nil {
-			abort(conn)
+			wire.Abort(conn)
 			h.out.Return(batch, now)
 			return
 		}

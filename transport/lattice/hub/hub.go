@@ -45,7 +45,7 @@ type session struct {
 func (s *session) close() {
 	s.once.Do(func() {
 		close(s.done)
-		s.conn.Close()
+		wire.Abort(s.conn)
 	})
 }
 

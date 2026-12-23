@@ -2,11 +2,11 @@ package node
 
 import (
 	"context"
-	"io"
 	"net"
-	"slices"
 	"sync"
 	"time"
+
+	"github.com/sagernet/sing-box/transport/lattice/wire"
 )
 
 const (
@@ -15,29 +15,6 @@ const (
 	hubProbeMin     = 100 * time.Millisecond
 	hubWatchdogTick = 100 * time.Millisecond
 )
-
-// abort closes the socket first, the layers above it after. A WebSocket conn
-// takes no deadlines and writes a close frame first, which waits behind a
-// stalled write on a dead path.
-func abort(conn net.Conn) {
-	var layers []io.Closer
-	for layer := any(conn); layer != nil; {
-		if closer, ok := layer.(io.Closer); ok {
-			layers = append(layers, closer)
-		}
-		upstream, ok := layer.(interface{ Upstream() any })
-		if !ok {
-			break
-		}
-		layer = upstream.Upstream()
-	}
-	layers[len(layers)-1].Close()
-	go func() {
-		for _, layer := range slices.Backward(layers[:len(layers)-1]) {
-			layer.Close()
-		}
-	}()
-}
 
 func (h *hubLink) RTT() time.Duration { return time.Duration(h.rtt.Load()) }
 
@@ -109,13 +86,13 @@ func (h *hubLink) prepare(ctx context.Context, s *standby, old net.Conn, owing i
 	stale := s.over || still != owing
 	s.access.Unlock()
 	if stale || h.hello(conn) != nil {
-		abort(conn)
+		wire.Abort(conn)
 		return
 	}
 	s.access.Lock()
 	s.conn = conn
 	s.access.Unlock()
-	abort(old)
+	wire.Abort(old)
 }
 
 // watchdog catches a path that died with no error. Sent but silent for a short
@@ -143,7 +120,7 @@ func (h *hubLink) watchdog(ctx context.Context, conn net.Conn, spare *standby) {
 		}
 		if silent > 2*max(hubSilenceMin, h.rto()) {
 			h.node.logger.Warn("hub silent for ", silent.Round(time.Millisecond), ", reconnecting")
-			abort(conn)
+			wire.Abort(conn)
 			return
 		}
 		if silent > max(hubStandbyMin, h.rto()) && probed != owing {

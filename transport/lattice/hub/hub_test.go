@@ -63,8 +63,13 @@ func newFixture(t *testing.T, clients map[wire.ID]Client, acl []Rule) *fixture {
 }
 
 func (f *fixture) connect(id wire.ID) (*testClient, wire.Netmap) {
+	return f.connectThrough(id, func(conn net.Conn) net.Conn { return conn })
+}
+
+// layer wraps the hub's end of the connection, as a transport would.
+func (f *fixture) connectThrough(id wire.ID, layer func(net.Conn) net.Conn) (*testClient, wire.Netmap) {
 	server, client := net.Pipe()
-	go f.hub.Serve(context.Background(), server)
+	go f.hub.Serve(context.Background(), layer(server))
 	c := &testClient{t: f.t, id: id, conn: client, reader: bufio.NewReader(client)}
 	f.t.Cleanup(func() { client.Close() })
 	c.send(wire.FrameHello, wire.SealHello(id, wire.ClientKey(f.master, id)))
@@ -161,6 +166,28 @@ func TestHubRejects(t *testing.T) {
 
 	first, _ := f.connect(enabled)
 	f.connect(enabled)
+	first.conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := wire.ReadFrame(first.reader); err == nil {
+		t.Fatal("replaced session still open")
+	}
+}
+
+// slowClose is a layer that says goodbye on a path that no longer answers.
+type slowClose struct {
+	net.Conn
+	wait chan struct{}
+}
+
+func (c slowClose) Upstream() any { return c.Conn }
+func (c slowClose) Close() error  { <-c.wait; return c.Conn.Close() }
+
+func TestReconnectDoesNotWaitForTheOldConnectionToClose(t *testing.T) {
+	id := wire.NewID()
+	f := newFixture(t, map[wire.ID]Client{id: {Address: host("100.100.0.1/32")}}, nil)
+	wait := make(chan struct{})
+	t.Cleanup(func() { close(wait) })
+	first, _ := f.connectThrough(id, func(conn net.Conn) net.Conn { return slowClose{conn, wait} })
+	f.connect(id)
 	first.conn.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := wire.ReadFrame(first.reader); err == nil {
 		t.Fatal("replaced session still open")
