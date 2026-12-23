@@ -165,8 +165,8 @@ func (pu *puncher) openSocketLocked(port uint16) (*socket, error) {
 	pu.nextSocket++
 	if s.buffer < socketBuffer {
 		n.smallBuffer.Do(func() {
-			n.logger.Info("the kernel gave the direct UDP socket a buffer of ", s.buffer>>10, " KiB, where ", socketBuffer>>10,
-				" KiB were asked for. At high rates packets are lost while this process waits for a CPU. ",
+			n.logger.Warn("the kernel gave the direct UDP socket a buffer of ", s.buffer>>10, " KiB, where ", socketBuffer>>10,
+				" KiB were asked for. On a path of 1 Gbit/s or more, packets are lost while this process waits for a CPU. ",
 				"On Linux, net.core.rmem_max and net.core.wmem_max set the limit; ", socketBuffer, " allows the full size")
 		})
 	}

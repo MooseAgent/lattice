@@ -122,11 +122,13 @@ A direct tunnel does not depend on the hub. Once open, it stays open while the h
 
 Lattice sizes its own queues for paths of 4 to 10 Gbit/s. Two limits lie outside it.
 
-The kernel caps the buffer of a UDP socket. Lattice asks for 16 MiB, which is what a 10 Gbit/s path delivers in 10 ms, and Linux grants 208 KiB by default. The client says so once at start. To allow the full size:
+The kernel caps the buffer of a UDP socket. Lattice asks for 16 MiB, which is what a 10 Gbit/s path delivers in 10 ms, and Linux grants 208 KiB by default. The client warns once at start when it gets less than it asked for. To allow the full size:
 
 ```
 sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
 ```
+
+In the test network, a direct path of 1 Gbit/s and 8 ms carried one TCP stream at 260 to 280 Mbit/s under the default limit and at 640 to 720 Mbit/s under a limit of 4 MiB, two runs each. At 200 Mbit/s and 40 ms the limit made no difference. A limit of 16 MiB gave the same rates as 4 MiB there; no path fast enough to tell them apart was at hand.
 
 A relayed path is one TCP connection per client, and its rate is bounded by the kernel's TCP buffers (`net.ipv4.tcp_rmem`, `net.ipv4.tcp_wmem`) as for any TCP connection over that path.
 
