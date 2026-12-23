@@ -1,6 +1,8 @@
 package node
 
 import (
+	"context"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,13 +14,20 @@ import (
 	"github.com/sagernet/sing/common/buf"
 )
 
-type countHandler struct{ packets atomic.Int64 }
+type countHandler struct {
+	packets atomic.Int64
+	more    chan struct{}
+}
 
 func (h *countHandler) Headroom() int { return 0 }
 
 func (h *countHandler) DeliverPackets(packets []*buf.Buffer) {
 	h.packets.Add(int64(len(packets)))
 	buf.ReleaseMulti(packets)
+	select {
+	case h.more <- struct{}{}:
+	default:
+	}
 }
 func (h *countHandler) SelfUpdated(wire.Node) {}
 
@@ -27,10 +36,30 @@ func benchmarkPath(b *testing.B, direct bool) {
 		"laptop": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
 		"server": {Address: host("100.100.0.2/32"), Tags: []string{"machine"}},
 	}, []hub.Rule{{From: []string{"human"}, To: []string{"machine"}}})
-	sink := new(countHandler)
-	server, _ := m.joinWith("server", direct, "", nil, func(o *Options) { o.Handler = sink })
+	// the hub over TCP, as deployed: a pipe would measure its own handoffs
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go m.hub.Serve(context.Background(), conn)
+		}
+	}()
+	overTCP := func(o *Options) {
+		o.DialHub = func(ctx context.Context) (net.Conn, error) {
+			return new(net.Dialer).DialContext(ctx, "tcp", listener.Addr().String())
+		}
+	}
+	sink := &countHandler{more: make(chan struct{}, 1)}
+	server, _ := m.joinWith("server", direct, "", nil, func(o *Options) { o.Handler = sink; overTCP(o) })
 	waitFor(b, "server in mesh", server.Ready)
-	laptop, _ := m.join("laptop", direct, "")
+	laptop, _ := m.joinWith("laptop", direct, "", nil, overTCP)
 	packet := udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), strings.Repeat("x", 1200))
 	// as the stack does under load: a few dozen packets at a time, each in a
 	// pooled buffer with room around it
@@ -58,6 +87,8 @@ func benchmarkPath(b *testing.B, direct bool) {
 		if sent-int(sink.packets.Load()-start) < 4*32 {
 			laptop.WritePackets(batch(32))
 			sent += 32
+		} else {
+			<-sink.more
 		}
 	}
 	b.StopTimer()
