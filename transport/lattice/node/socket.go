@@ -18,9 +18,12 @@ import (
 )
 
 const (
-	socketBuffer = 8 << 20
-	// largest datagram that can be ours or QUIC's, with room to spare
-	maxDatagram = 2048
+	// what a 10 Gbit/s path delivers in the 10 ms a reader may wait for a CPU.
+	// The kernel grants no more than its own limit.
+	socketBuffer = 16 << 20
+	// ours and QUIC's end at directPacket; a path of Ethernet carries no
+	// datagram longer than this
+	maxDatagram = 1500
 	quicBacklog = 256
 	// read errors in a row before a socket counts as dead
 	readPatience = 64
@@ -35,14 +38,16 @@ type socket struct {
 	conn net.PacketConn
 	udp  *udp.Socket
 	// IPv6 socket: IPv4 peers are addressed in mapped form
-	mapped    bool
+	mapped bool
+	// smaller of the receive and send buffers the kernel granted
+	buffer    int
 	quic      *quicConn
 	transport *quic.Transport
 }
 
 // headroom: bytes to keep free in front of every datagram read.
 func newSocket(id punch.SocketID, conn net.PacketConn, headroom int) *socket {
-	s := &socket{id: id, conn: conn}
+	s := &socket{id: id, conn: conn, buffer: socketBuffer}
 	s.quic = &quicConn{socket: s, inbound: make(chan datagram, quicBacklog), closed: make(chan struct{}), expired: make(chan struct{})}
 	s.transport = &quic.Transport{Conn: s.quic}
 	if raw, isUDP := conn.(*net.UDPConn); isUDP {
@@ -57,6 +62,7 @@ func newSocket(id punch.SocketID, conn net.PacketConn, headroom int) *socket {
 		}
 		raw.SetReadBuffer(socketBuffer)
 		raw.SetWriteBuffer(socketBuffer)
+		s.buffer = granted(raw)
 	}
 	s.udp = udp.NewDetourSocket(conn, N.ReadWaitOptions{FrontHeadroom: headroom, MTU: maxDatagram})
 	return s

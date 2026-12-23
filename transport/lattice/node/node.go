@@ -66,6 +66,8 @@ type Node struct {
 	egress   atomic.Pointer[netip.Addr]
 	rebound  stamp
 	settling atomic.Bool
+	// said once
+	smallBuffer sync.Once
 
 	self   atomic.Pointer[wire.Node]
 	routes atomic.Pointer[routeTable]

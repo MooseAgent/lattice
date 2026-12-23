@@ -163,6 +163,13 @@ func (pu *puncher) openSocketLocked(port uint16) (*socket, error) {
 	}
 	s := newSocket(pu.nextSocket, conn, n.handler.Headroom())
 	pu.nextSocket++
+	if s.buffer < socketBuffer {
+		n.smallBuffer.Do(func() {
+			n.logger.Info("the kernel gave the direct UDP socket a buffer of ", s.buffer>>10, " KiB, where ", socketBuffer>>10,
+				" KiB were asked for. At high rates packets are lost while this process waits for a CPU. ",
+				"On Linux, net.core.rmem_max and net.core.wmem_max set the limit; ", socketBuffer, " allows the full size")
+		})
+	}
 	listener, err := s.transport.Listen(n.serverTLS, quicConfig())
 	if err != nil {
 		conn.Close()
