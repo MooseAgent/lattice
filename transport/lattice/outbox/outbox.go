@@ -13,8 +13,7 @@ import (
 
 const (
 	MaxSignalBytes = 64 << 10
-	// room for a burst at several Gbit/s; CoDel keeps the queue far below it
-	MaxDataBytes = 8 << 20
+	MaxDataBytes   = queue.MaxBurst
 	// a relayed packet this late is better lost
 	MaxDataAge = time.Second
 	// a punch attempt lasts this long; its signal is of use until then

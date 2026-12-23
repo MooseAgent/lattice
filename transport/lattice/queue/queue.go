@@ -16,6 +16,12 @@ const (
 	codelFloor = 2 * 1500
 )
 
+// MaxBurst bounds a queue of data in memory. CoDel bounds its wait, and lets
+// a burst wait one codelInterval before the first drop: 50 MB at 4 Gbit/s.
+// This holds that, or half an interval at 10 Gbit/s. A smaller bound would
+// act before CoDel does and cut the tail off every such burst.
+const MaxBurst = 64 << 20
+
 type entry[T any] struct {
 	item T
 	size int

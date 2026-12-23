@@ -9,9 +9,8 @@ import (
 )
 
 const (
-	maxInboxBytes = 8 << 20
-	maxInboxAge   = time.Second
-	inboxBatch    = 64
+	maxInboxAge = time.Second
+	inboxBatch  = 64
 )
 
 // inbox holds packets accepted for the local stack. The readers that fill it
@@ -27,7 +26,7 @@ type inbox struct {
 func newInbox() *inbox {
 	return &inbox{
 		packets: queue.CoDel[*buf.Buffer]{FIFO: queue.FIFO[*buf.Buffer]{
-			MaxBytes: maxInboxBytes, MaxAge: maxInboxAge, Dropped: (*buf.Buffer).Release,
+			MaxBytes: queue.MaxBurst, MaxAge: maxInboxAge, Dropped: (*buf.Buffer).Release,
 		}},
 		ready: make(chan struct{}, 1),
 	}
