@@ -3,12 +3,10 @@ package wire
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
-	"io"
 
-	"golang.org/x/crypto/hkdf"
+	"lukechampine.com/blake3"
 )
 
 const KeySize = 32
@@ -44,22 +42,22 @@ func (k *Key) UnmarshalText(text []byte) error {
 	return nil
 }
 
-func derive(secret []byte, label string, parts ...[]byte) Key {
-	info := []byte(label)
+// every derived value: BLAKE3 keyed hash of a label, then the variable part
+func derive(key Key, label string, parts ...[]byte) Key {
+	h := blake3.New(KeySize, key[:])
+	h.Write([]byte(label))
 	for _, p := range parts {
-		info = append(info, p...)
+		h.Write(p)
 	}
 	var k Key
-	if _, err := io.ReadFull(hkdf.New(sha256.New, secret, nil, info), k[:]); err != nil {
-		panic(err)
-	}
+	h.Sum(k[:0])
 	return k
 }
 
-func ClientKey(master Key, id ID) Key { return derive(master[:], "lattice client v1", id[:]) }
+func ClientKey(master Key, id ID) Key { return derive(master, "lattice client v1", id[:]) }
 
 func NodeKey(client Key) ed25519.PrivateKey {
-	seed := derive(client[:], "lattice node v1")
+	seed := derive(client, "lattice node v1")
 	return ed25519.NewKeyFromSeed(seed[:])
 }
 

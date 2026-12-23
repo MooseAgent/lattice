@@ -73,7 +73,7 @@ func (f *fixture) connectThrough(id wire.ID, layer func(net.Conn) net.Conn) (*te
 	go f.hub.Serve(context.Background(), layer(server))
 	c := &testClient{t: f.t, id: id, conn: client, reader: bufio.NewReader(client)}
 	f.t.Cleanup(func() { client.Close() })
-	c.send(wire.FrameHello, wire.SealHello(id, wire.ClientKey(f.master, id)))
+	c.send(wire.FrameHello, wire.Hello(id, wire.ClientKey(f.master, id), time.Now()))
 	frame := c.read()
 	if frame.Type != wire.FrameNetmap {
 		f.t.Fatalf("got frame %d: %s", frame.Type, frame.Body)
@@ -154,13 +154,18 @@ func TestHubRejects(t *testing.T) {
 		enabled:  {Address: host("100.100.0.1/32")},
 		disabled: {Address: host("100.100.0.2/32"), Disabled: true},
 	}, nil)
-	for id, want := range map[wire.ID]string{disabled: "disabled", stranger: "authentication"} {
+	now, hourAgo := time.Now(), time.Now().Add(-time.Hour)
+	for _, hello := range []struct {
+		id   wire.ID
+		sent time.Time
+		want string
+	}{{disabled, now, "disabled"}, {stranger, now, "authentication"}, {enabled, hourAgo, "clock"}} {
 		server, client := net.Pipe()
 		go f.hub.Serve(context.Background(), server)
 		c := &testClient{t: t, conn: client, reader: bufio.NewReader(client)}
-		c.send(wire.FrameHello, wire.SealHello(id, wire.ClientKey(f.master, id)))
-		if frame := c.read(); frame.Type != wire.FrameReject || !strings.Contains(string(frame.Body), want) {
-			t.Fatalf("got %d %q, want reject %q", frame.Type, frame.Body, want)
+		c.send(wire.FrameHello, wire.Hello(hello.id, wire.ClientKey(f.master, hello.id), hello.sent))
+		if frame := c.read(); frame.Type != wire.FrameReject || !strings.Contains(string(frame.Body), hello.want) {
+			t.Fatalf("got %d %q, want reject %q", frame.Type, frame.Body, hello.want)
 		}
 		client.Close()
 	}
@@ -206,7 +211,7 @@ func TestFramesBehindTheHelloAreRelayed(t *testing.T) {
 	server, client := net.Pipe()
 	t.Cleanup(func() { client.Close() })
 	go f.hub.Serve(context.Background(), server)
-	hello := wire.AppendFrame(nil, wire.FrameHello, wire.SealHello(a, wire.ClientKey(f.master, a)))
+	hello := wire.AppendFrame(nil, wire.FrameHello, wire.Hello(a, wire.ClientKey(f.master, a), time.Now()))
 	go client.Write(wire.AppendFrame(hello, wire.FrameRelay, b[:], []byte("early")))
 	go io.Copy(io.Discard, client)
 	for {

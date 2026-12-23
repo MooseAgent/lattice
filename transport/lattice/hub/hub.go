@@ -87,10 +87,10 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn) error {
 	if first.Type != wire.FrameHello {
 		return errors.New("first frame is not hello")
 	}
-	id, err := wire.OpenHello(first.Body, h.registry.key)
+	id, err := wire.VerifyHello(first.Body, h.registry.key, time.Now())
 	first.Raw.Release()
 	if err != nil {
-		h.reject(conn, "authentication failed")
+		h.reject(conn, err.Error())
 		return err
 	}
 	if h.registry.clients[id].Disabled {

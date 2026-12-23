@@ -152,7 +152,7 @@ func (h *hubLink) open(ctx context.Context) (net.Conn, error) {
 // after the hello the hub sends to this connection only.
 func (h *hubLink) hello(conn net.Conn) error {
 	stop := time.AfterFunc(hubDialTimeout, func() { wire.Abort(conn) })
-	_, err := conn.Write(wire.AppendFrame(nil, wire.FrameHello, wire.SealHello(h.node.id, h.node.key)))
+	_, err := conn.Write(wire.AppendFrame(nil, wire.FrameHello, wire.Hello(h.node.id, h.node.key, time.Now())))
 	if !stop.Stop() && err == nil {
 		err = context.DeadlineExceeded
 	}

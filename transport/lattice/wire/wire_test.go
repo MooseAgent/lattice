@@ -3,13 +3,18 @@ package wire
 import (
 	"bufio"
 	"bytes"
+	"crypto/ed25519"
+	"encoding/binary"
 	"io"
 	"net/netip"
+	"slices"
 	"testing"
 	"testing/iotest"
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/punch"
+
+	"lukechampine.com/blake3"
 )
 
 func TestIDText(t *testing.T) {
@@ -45,23 +50,64 @@ func TestKeyDerivation(t *testing.T) {
 	}
 }
 
+// a derived value is the BLAKE3 keyed hash of its label, then the variable part
+func TestDerivationIsBLAKE3Keyed(t *testing.T) {
+	keyed := func(key Key, message string) Key {
+		h := blake3.New(KeySize, key[:])
+		h.Write([]byte(message))
+		return Key(h.Sum(nil))
+	}
+	master, id := NewKey(), NewID()
+	client := keyed(master, "lattice client v1"+string(id[:]))
+	if ClientKey(master, id) != client {
+		t.Fatal("client key")
+	}
+	seed := keyed(client, "lattice node v1")
+	if !NodeKey(client).Equal(ed25519.NewKeyFromSeed(seed[:])) {
+		t.Fatal("node key")
+	}
+	now := time.Unix(1798070400, 0)
+	hello := Hello(id, client, now)
+	sent := binary.BigEndian.AppendUint64(nil, uint64(now.Unix()))
+	tag := keyed(client, "lattice hello v1"+string(sent))
+	if !bytes.Equal(hello, slices.Concat(id[:], sent, tag[:])) {
+		t.Fatalf("hello %x", hello)
+	}
+}
+
 func TestHello(t *testing.T) {
 	var master Key
 	master[5] = 9
-	id := NewID()
+	id, now := NewID(), time.Unix(1798070400, 0)
 	keyOf := func(i ID) (Key, bool) { return ClientKey(master, i), i == id }
-	hello := SealHello(id, ClientKey(master, id))
-	got, err := OpenHello(hello, keyOf)
-	if err != nil || got != id {
-		t.Fatalf("open: %v", err)
+	hello := Hello(id, ClientKey(master, id), now)
+	got, err := VerifyHello(hello, keyOf, now)
+	if err != nil || got != id || len(hello) != HelloLen {
+		t.Fatalf("verify: %v", err)
 	}
 	hello[len(hello)-1] ^= 1
-	if _, err = OpenHello(hello, keyOf); err == nil {
-		t.Fatal("tampered hello accepted")
+	if _, err = VerifyHello(hello, keyOf, now); err != errAuth {
+		t.Fatalf("tampered hello: %v", err)
 	}
 	other := NewID()
-	if _, err = OpenHello(SealHello(other, ClientKey(master, other)), keyOf); err == nil {
-		t.Fatal("unknown ID accepted")
+	if _, err = VerifyHello(Hello(other, ClientKey(master, other), now), keyOf, now); err != errAuth {
+		t.Fatalf("unknown ID: %v", err)
+	}
+}
+
+func TestHelloIsHeldToTheHubsClock(t *testing.T) {
+	id, key := NewID(), NewKey()
+	keyOf := func(ID) (Key, bool) { return key, true }
+	// the last base is 100 s before the seconds wrap
+	for _, base := range []time.Time{time.Unix(1798070400, 0), time.Unix(0, 0), time.Unix(-100, 0)} {
+		for offset, want := range map[time.Duration]error{
+			0: nil, 300 * time.Second: nil, -300 * time.Second: nil,
+			301 * time.Second: errClock, -301 * time.Second: errClock, 24 * time.Hour: errClock,
+		} {
+			if _, err := VerifyHello(Hello(id, key, base), keyOf, base.Add(offset)); err != want {
+				t.Errorf("hello at %d read at %+v: %v", base.Unix(), offset, err)
+			}
+		}
 	}
 }
 

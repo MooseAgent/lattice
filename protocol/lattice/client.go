@@ -89,7 +89,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		return nil, err
 	}
 	if hubLinkInClear(options) {
-		logger.Warn("hub link uses no TLS: relayed packets and the hello are sent in clear, and the hello can be replayed")
+		logger.Warn("hub link uses no TLS: relayed packets are sent in clear, and anyone on the path can take the link over")
 	}
 	e := &ClientEndpoint{
 		Adapter:   endpoint.NewAdapterWithDialerOptions(C.TypeLatticeClient, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
