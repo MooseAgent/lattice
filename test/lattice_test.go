@@ -14,7 +14,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
-	"github.com/sagernet/tailscale/net/stun"
+	"github.com/sagernet/sing-tailscale/stun"
 
 	"github.com/stretchr/testify/require"
 )

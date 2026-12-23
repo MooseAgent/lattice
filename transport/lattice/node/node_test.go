@@ -15,10 +15,12 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/transport/lattice/hub"
 	"github.com/sagernet/sing-box/transport/lattice/punch"
+	"github.com/sagernet/sing-box/transport/lattice/session"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing-tailscale/stun"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/logger"
-	"github.com/sagernet/tailscale/net/stun"
 )
 
 type captureHandler struct {
@@ -230,21 +232,21 @@ func TestRelayThenDirect(t *testing.T) {
 	waitFor(t, "server in mesh", server.Ready)
 	laptop, laptopRx := m.join("laptop", true, "")
 
-	laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "early")})
+	laptop.WritePackets(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "early")))
 	serverRx.expect(t, "early")
 
-	server.WritePackets([][]byte{udpPacket(ap("100.100.0.2:53"), ap("100.100.0.1:5000"), "reply")})
+	server.WritePackets(packets(udpPacket(ap("100.100.0.2:53"), ap("100.100.0.1:5000"), "reply")))
 	laptopRx.expect(t, "reply")
 
-	server.WritePackets([][]byte{udpPacket(ap("100.100.0.2:22"), ap("100.100.0.1:5001"), "unsolicited")})
+	server.WritePackets(packets(udpPacket(ap("100.100.0.2:22"), ap("100.100.0.1:5001"), "unsolicited")))
 	laptopRx.expectNone(t)
 
 	waitFor(t, "direct tunnel", func() bool {
-		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
+		laptop.WritePackets(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")))
 		p := laptop.peerByID(m.ids["server"])
 		return p != nil && p.direct.Load() != nil
 	})
-	laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "direct")})
+	laptop.WritePackets(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "direct")))
 	serverRx.skipUntil(t, "direct")
 	if p := server.peerByID(m.ids["laptop"]); p.direct.Load() == nil {
 		t.Fatal("server side has no direct tunnel")
@@ -260,7 +262,7 @@ func directPair(t *testing.T) (m *mesh, laptop, server *Node, serverRx *captureH
 	waitFor(t, "server in mesh", server.Ready)
 	laptop, _ = m.join("laptop", true, "")
 	waitFor(t, "direct tunnel on both sides", func() bool {
-		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
+		laptop.WritePackets(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")))
 		p, q := laptop.peerByID(m.ids["server"]), server.peerByID(m.ids["laptop"])
 		return p != nil && q != nil && p.direct.Load() != nil && q.direct.Load() != nil
 	})
@@ -276,7 +278,7 @@ func TestSessionOutlivesRebind(t *testing.T) {
 
 	laptop.Rebind()
 	started := time.Now()
-	laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "after rebind")})
+	laptop.WritePackets(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "after rebind")))
 	serverRx.skipUntil(t, "after rebind")
 	// only a packet under the old keys moves the old tunnel
 	waitFor(t, "server to follow the laptop's packets to its new socket", func() bool {
@@ -297,7 +299,7 @@ func TestOneWayTrafficKeepsThePathTrusted(t *testing.T) {
 	m, laptop, _, serverRx := directPair(t)
 	p := laptop.peerByID(m.ids["server"])
 	for range 40 {
-		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "one way")})
+		laptop.WritePackets(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "one way")))
 		time.Sleep(10 * time.Millisecond)
 		if p.suspect.Load() {
 			t.Fatal("path became suspect although the peer was receiving")
@@ -313,11 +315,13 @@ func TestOnlyTheNewestPacketMovesTheTunnel(t *testing.T) {
 	p, q := laptop.peerByID(m.ids["server"]), server.peerByID(m.ids["laptop"])
 	out, in := p.direct.Load(), q.direct.Load()
 	was := in.via.Load()
-	late, err := out.session.Seal(nil, udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "late"))
-	if err != nil {
+	late := make([]byte, session.Header, 256)
+	late = append(late, udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "late")...)
+	late = late[:len(late)+session.Tag]
+	if err := out.session.Seal(late); err != nil {
 		t.Fatal(err)
 	}
-	out.send([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "newer")}, time.Now())
+	out.send(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "newer")), time.Now())
 	elsewhere, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +357,7 @@ func TestRebindWithoutHub(t *testing.T) {
 	waitFor(t, "server in mesh", server.Ready)
 	laptop, _ := m.joinWith("laptop", true, "", nil, cut)
 	waitFor(t, "direct tunnel on both sides", func() bool {
-		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
+		laptop.WritePackets(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")))
 		p, q := laptop.peerByID(m.ids["server"]), server.peerByID(m.ids["laptop"])
 		return p != nil && q != nil && p.direct.Load() != nil && q.direct.Load() != nil
 	})
@@ -362,7 +366,7 @@ func TestRebindWithoutHub(t *testing.T) {
 	server.hub.reset()
 	laptop.Rebind()
 	waitFor(t, "packets to flow again", func() bool {
-		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "after rebind")})
+		laptop.WritePackets(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "after rebind")))
 		return serverRx.has("after rebind")
 	})
 	waitFor(t, "server to learn the laptop's new epoch", func() bool {
@@ -391,7 +395,7 @@ func TestNewMappingRebinds(t *testing.T) {
 		return laptop.punch.epoch
 	}
 	waitFor(t, "direct tunnel", func() bool {
-		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
+		laptop.WritePackets(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")))
 		p := laptop.peerByID(m.ids["server"])
 		return p != nil && p.direct.Load() != nil
 	})
@@ -416,12 +420,12 @@ func TestOversizedPacketGoesByRelay(t *testing.T) {
 	waitFor(t, "server in mesh", server.Ready)
 	laptop, _ := m.join("laptop", true, "")
 	waitFor(t, "direct tunnel", func() bool {
-		laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")})
+		laptop.WritePackets(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")))
 		p := laptop.peerByID(m.ids["server"])
 		return p != nil && p.direct.Load() != nil
 	})
 	big := strings.Repeat("x", 3000)
-	laptop.WritePackets([][]byte{udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), big)})
+	laptop.WritePackets(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), big)))
 	serverRx.skipUntil(t, big)
 	if laptop.peerByID(m.ids["server"]).direct.Load() == nil {
 		t.Fatal("oversized packet closed the tunnel")
@@ -439,9 +443,9 @@ func TestExitNodeAndSpoofing(t *testing.T) {
 	waitFor(t, "exit in mesh", exit.Ready)
 	phone, phoneRx := m.join("phone", false, "exit")
 
-	phone.WritePackets([][]byte{udpPacket(ap("100.100.0.1:6000"), ap("1.1.1.1:53"), "query")})
+	phone.WritePackets(packets(udpPacket(ap("100.100.0.1:6000"), ap("1.1.1.1:53"), "query")))
 	exitRx.expect(t, "query")
-	exit.WritePackets([][]byte{udpPacket(ap("1.1.1.1:53"), ap("100.100.0.1:6000"), "answer")})
+	exit.WritePackets(packets(udpPacket(ap("1.1.1.1:53"), ap("100.100.0.1:6000"), "answer")))
 	phoneRx.expect(t, "answer")
 
 	forger := phone.peerByID(m.ids["other"])
@@ -469,12 +473,12 @@ func TestSTUNObservations(t *testing.T) {
 	pu.access.Lock()
 	observed := len(pu.agent.Candidates())
 	server := netip.MustParseAddrPort("192.0.2.1:3478")
-	known := stun.NewTxID()
+	known, other := [12]byte{1}, [12]byte{2}
 	pu.stunPending[known] = stunRequest{server: server, sent: time.Now()}
 	pu.access.Unlock()
 
 	mapped := netip.MustParseAddrPort("203.0.113.77:4000")
-	pu.stunReply(punch.MainSocket, server, stun.Response(stun.NewTxID(), mapped))
+	pu.stunReply(punch.MainSocket, server, stun.Response(other, mapped))
 	pu.stunReply(punch.MainSocket, netip.MustParseAddrPort("192.0.2.2:3478"), stun.Response(known, mapped))
 	pu.stunReply(punch.MainSocket, server, stun.Request(known))
 	pu.access.Lock()
@@ -501,13 +505,13 @@ func TestExitBeforeNetmap(t *testing.T) {
 	go func() {
 		for packet := range exitRx.packets {
 			flow, _ := parseFlow(packet)
-			exit.WritePackets([][]byte{udpPacket(flow.dst, flow.src, "answer")})
+			exit.WritePackets(packets(udpPacket(flow.dst, flow.src, "answer")))
 		}
 	}()
 
 	start := time.Now()
 	phone, phoneRx := m.join("phone", false, m.ids["exit"].String(), host("100.100.0.1/32")...)
-	phone.WritePackets([][]byte{udpPacket(ap("100.100.0.1:6000"), ap("1.1.1.1:53"), "query")})
+	phone.WritePackets(packets(udpPacket(ap("100.100.0.1:6000"), ap("1.1.1.1:53"), "query")))
 	phoneRx.expect(t, "answer")
 	if elapsed := time.Since(start); elapsed > time.Second || phone.Ready() {
 		t.Fatalf("reply after %v, netmap seen: %v", elapsed, phone.Ready())
@@ -596,7 +600,7 @@ func TestPingFromCachedEndpoints(t *testing.T) {
 	})
 	waitFor(t, "netmap", phone.Ready)
 	sent := time.Now()
-	phone.WritePackets([][]byte{udpPacket(ap("100.100.0.1:6000"), ap("1.1.1.1:53"), "query")})
+	phone.WritePackets(packets(udpPacket(ap("100.100.0.1:6000"), ap("1.1.1.1:53"), "query")))
 	waitFor(t, "probe to the exit's cached candidate", func() bool {
 		main.access.Lock()
 		defer main.access.Unlock()
@@ -605,4 +609,9 @@ func TestPingFromCachedEndpoints(t *testing.T) {
 	if elapsed := time.Since(sent); elapsed >= time.Second {
 		t.Fatalf("first probe after %v; the CallMeMaybe reply is held back for 2 s", elapsed)
 	}
+}
+
+// packets wraps IP packets the way the stack hands them over.
+func packets(raw ...[]byte) []*buf.Buffer {
+	return common.Map(raw, func(packet []byte) *buf.Buffer { return buf.As(slices.Clone(packet)) })
 }

@@ -2,13 +2,13 @@ package node
 
 import (
 	"net/netip"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/punch"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing/common/buf"
 )
 
 const (
@@ -63,31 +63,37 @@ func (p *peer) touch(now time.Time) {
 	}
 }
 
-func tooLarge(packet []byte) bool { return len(packet) > maxDirectIP }
-
-// send takes IP packets for this peer: direct if there is a tunnel and they
-// fit, by relay if not, both ways while the tunnel is suspect.
-func (p *peer) send(packets [][]byte, now time.Time) {
+// send takes over IP packets for this peer: direct if there is a tunnel and
+// they fit, by relay if not, both ways while the tunnel is suspect. A packet
+// is sealed where it lies, so its copy for the relay is made first.
+func (p *peer) send(packets []*buf.Buffer, now time.Time) {
 	p.touch(now)
-	sent := false
-	if t := p.direct.Load(); t != nil {
-		direct := packets
-		if slices.ContainsFunc(packets, tooLarge) {
-			if p.oversized.CompareAndSwap(false, true) {
-				p.node.logger.Warn("packets to ", p.name(), " exceed the direct path's ", maxDirectIP,
-					" bytes; such packets go by relay, consider a lower mtu")
-			}
-			direct = slices.DeleteFunc(slices.Clone(packets), tooLarge)
+	t := p.direct.Load()
+	hedge := t == nil || p.suspect.Load()
+	direct := packets[:0]
+	for _, packet := range packets {
+		large := packet.Len() > maxDirectIP
+		if large && t != nil && p.oversized.CompareAndSwap(false, true) {
+			p.node.logger.Warn("packet of ", packet.Len(), " bytes to ", p.name(), " exceeds the direct path's ",
+				maxDirectIP, "; such packets go by relay, consider a lower mtu")
 		}
-		if sent = len(direct) == 0 || t.send(direct, now); sent && len(direct) > 0 {
-			p.owed.owe(now)
+		if hedge || large {
+			p.node.hub.sendRelay(p.id, packet.Bytes(), now)
+		}
+		if t == nil || large {
+			packet.Release()
+		} else {
+			direct = append(direct, packet)
 		}
 	}
-	relayAll := !sent || p.suspect.Load()
-	for _, packet := range packets {
-		if relayAll || tooLarge(packet) {
-			p.node.hub.sendRelay(p.id, packet, now)
-		}
+	if len(direct) == 0 {
+		return
+	}
+	if t.send(direct, now) {
+		p.owed.owe(now)
+	} else {
+		// those packets are gone; the next ones also go by relay
+		p.suspect.Store(true)
 	}
 }
 

@@ -36,7 +36,7 @@ func untracked(ctx context.Context) context.Context {
 
 // direct sockets bypass detour: hole punching needs real UDP.
 func newUDPListener(ctx context.Context, options option.DialerOptions) (func(context.Context, uint16) (net.PacketConn, error), error) {
-	options.Detour = ""
+	options.Detour = option.OutboundReference{}
 	ephemeral, err := dialer.NewDefault(ctx, options)
 	if err != nil {
 		return nil, err

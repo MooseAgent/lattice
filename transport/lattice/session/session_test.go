@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"math/rand/v2"
@@ -26,9 +27,16 @@ func pair(t testing.TB, secret string) (dialer, acceptor *Session) {
 }
 
 func seal(t testing.TB, s *Session, packet string) []byte {
-	datagram, err := s.Seal(nil, []byte(packet))
-	require.NoError(t, err)
+	datagram := make([]byte, Header+len(packet)+Tag)
+	copy(datagram[Header:], packet)
+	require.NoError(t, s.Seal(datagram))
 	return datagram
+}
+
+// open leaves the datagram as it was, so a test can offer it again.
+func open(s *Session, datagram []byte) (string, bool, error) {
+	packet, newest, err := s.Open(bytes.Clone(datagram))
+	return string(packet), newest, err
 }
 
 func TestBothDirectionsOpen(t *testing.T) {
@@ -38,24 +46,24 @@ func TestBothDirectionsOpen(t *testing.T) {
 	index, ok := Index(datagram)
 	require.True(t, ok)
 	require.Equal(t, acceptor.Index(), index)
-	packet, newest, err := acceptor.Open(nil, datagram)
+	packet, newest, err := open(acceptor, datagram)
 	require.NoError(t, err)
 	require.True(t, newest)
-	require.Equal(t, "ping", string(packet))
+	require.Equal(t, "ping", packet)
 
 	datagram = seal(t, acceptor, "pong")
 	index, _ = Index(datagram)
 	require.Equal(t, dialer.Index(), index)
-	packet, _, err = dialer.Open(nil, datagram)
+	packet, _, err = open(dialer, datagram)
 	require.NoError(t, err)
-	require.Equal(t, "pong", string(packet))
+	require.Equal(t, "pong", packet)
 }
 
 func TestEmptyPacketOpens(t *testing.T) {
 	dialer, acceptor := pair(t, "a")
 	datagram := seal(t, dialer, "")
 	require.Len(t, datagram, Overhead)
-	packet, newest, err := acceptor.Open(nil, datagram)
+	packet, newest, err := open(acceptor, datagram)
 	require.NoError(t, err)
 	require.True(t, newest)
 	require.Empty(t, packet)
@@ -65,11 +73,11 @@ func TestOnlyThePeerOpens(t *testing.T) {
 	dialer, acceptor := pair(t, "a")
 	_, stranger := pair(t, "b")
 	datagram := seal(t, dialer, "ping")
-	_, _, err := stranger.Open(nil, datagram)
+	_, _, err := open(stranger, datagram)
 	require.Error(t, err)
-	_, _, err = dialer.Open(nil, datagram)
+	_, _, err = open(dialer, datagram)
 	require.Error(t, err, "a packet must not open at its sender")
-	_, _, err = acceptor.Open(nil, datagram)
+	_, _, err = open(acceptor, datagram)
 	require.NoError(t, err)
 }
 
@@ -79,34 +87,34 @@ func TestEveryByteIsAuthenticated(t *testing.T) {
 	for i := range datagram {
 		forged := append([]byte(nil), datagram...)
 		forged[i] ^= 1
-		_, _, err := acceptor.Open(nil, forged)
+		_, _, err := open(acceptor, forged)
 		require.Error(t, err, "byte %d", i)
 	}
-	_, _, err := acceptor.Open(nil, datagram)
+	_, _, err := open(acceptor, datagram)
 	require.NoError(t, err, "a forgery must not use up the counter")
 }
 
 func TestReplayIsRefused(t *testing.T) {
 	dialer, acceptor := pair(t, "a")
 	datagram := seal(t, dialer, "once")
-	_, _, err := acceptor.Open(nil, datagram)
+	_, _, err := open(acceptor, datagram)
 	require.NoError(t, err)
-	_, _, err = acceptor.Open(nil, datagram)
+	_, _, err = open(acceptor, datagram)
 	require.ErrorIs(t, err, errReplay)
 }
 
 func TestReorderedPacketsOpenOnceAndOnlyTheLatestIsNewest(t *testing.T) {
 	dialer, acceptor := pair(t, "a")
 	first, second, third := seal(t, dialer, "1"), seal(t, dialer, "2"), seal(t, dialer, "3")
-	_, newest, err := acceptor.Open(nil, third)
+	_, newest, err := open(acceptor, third)
 	require.NoError(t, err)
 	require.True(t, newest)
 	for _, late := range [][]byte{first, second} {
-		_, newest, err = acceptor.Open(nil, late)
+		_, newest, err = open(acceptor, late)
 		require.NoError(t, err)
 		require.False(t, newest, "a late packet says nothing about where the peer is now")
 	}
-	_, _, err = acceptor.Open(nil, first)
+	_, _, err = open(acceptor, first)
 	require.ErrorIs(t, err, errReplay)
 }
 
@@ -114,9 +122,9 @@ func TestPacketsOlderThanTheWindowAreRefused(t *testing.T) {
 	dialer, acceptor := pair(t, "a")
 	old := seal(t, dialer, "old")
 	dialer.out.counter.Add(windowSize)
-	_, _, err := acceptor.Open(nil, seal(t, dialer, "new"))
+	_, _, err := open(acceptor, seal(t, dialer, "new"))
 	require.NoError(t, err)
-	_, _, err = acceptor.Open(nil, old)
+	_, _, err = open(acceptor, old)
 	require.ErrorIs(t, err, errReplay)
 }
 
@@ -132,9 +140,9 @@ func TestKeysChangeAcrossARangeUnnoticed(t *testing.T) {
 	require.NotEqual(t, before, after, "ranges must not share a key")
 	// reordered across the edge
 	for _, i := range []int{2, 0, 3, 1} {
-		packet, _, err := acceptor.Open(nil, datagrams[i])
+		packet, _, err := open(acceptor, datagrams[i])
 		require.NoError(t, err)
-		require.Equal(t, string(rune('a'+i)), string(packet))
+		require.Equal(t, string(rune('a'+i)), packet)
 	}
 }
 
@@ -153,7 +161,7 @@ func TestDirectionsDoNotShareAKey(t *testing.T) {
 func TestARangeCannotBeSkipped(t *testing.T) {
 	dialer, acceptor := pair(t, "a")
 	dialer.out.counter.Store(2 << rangeBits)
-	_, _, err := acceptor.Open(nil, seal(t, dialer, "far"))
+	_, _, err := open(acceptor, seal(t, dialer, "far"))
 	require.ErrorIs(t, err, errRange)
 }
 
@@ -202,13 +210,13 @@ func TestWindowMatchesModel(t *testing.T) {
 
 func BenchmarkSealOpen(b *testing.B) {
 	dialer, acceptor := pair(b, "a")
-	packet := make([]byte, 1280)
-	sealed := make([]byte, 0, 1280+Overhead)
-	opened := make([]byte, 0, 1280)
-	b.SetBytes(int64(len(packet)))
+	datagram := make([]byte, Header+1280+Tag)
+	b.SetBytes(1280)
 	for b.Loop() {
-		datagram, _ := dialer.Seal(sealed[:0], packet)
-		if _, _, err := acceptor.Open(opened[:0], datagram); err != nil {
+		if err := dialer.Seal(datagram); err != nil {
+			b.Fatal(err)
+		}
+		if _, _, err := acceptor.Open(datagram); err != nil {
 			b.Fatal(err)
 		}
 	}

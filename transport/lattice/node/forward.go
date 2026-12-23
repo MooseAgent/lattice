@@ -1,7 +1,6 @@
 package node
 
 import (
-	"slices"
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/wire"
@@ -10,9 +9,9 @@ import (
 
 const maxEarlyPackets = 256
 
-// WritePackets takes IP packets from the local stack. Packets in a row for
-// one peer go out together.
-func (n *Node) WritePackets(packets [][]byte) {
+// WritePackets takes over IP packets from the local stack. Packets in a row
+// for one peer go out together.
+func (n *Node) WritePackets(packets []*buf.Buffer) {
 	if !n.fastStart && !n.mapped.Load() && n.queueEarly(packets) {
 		return
 	}
@@ -23,7 +22,10 @@ func (n *Node) WritePackets(packets [][]byte) {
 		start int
 	)
 	for i, packet := range packets {
-		p := n.route(routes, packet, now)
+		p := n.route(routes, packet.Bytes(), now)
+		if p == nil {
+			packet.Release()
+		}
 		if p == to {
 			continue
 		}
@@ -56,7 +58,7 @@ func (n *Node) route(routes *routeTable, packet []byte, now time.Time) *peer {
 }
 
 // before the first netmap packets wait, so the device can be up at once.
-func (n *Node) queueEarly(packets [][]byte) bool {
+func (n *Node) queueEarly(packets []*buf.Buffer) bool {
 	n.early.Lock()
 	defer n.early.Unlock()
 	if n.mapped.Load() {
@@ -64,7 +66,9 @@ func (n *Node) queueEarly(packets [][]byte) bool {
 	}
 	for _, packet := range packets {
 		if len(n.earlyQueue) < maxEarlyPackets {
-			n.earlyQueue = append(n.earlyQueue, slices.Clone(packet))
+			n.earlyQueue = append(n.earlyQueue, packet)
+		} else {
+			packet.Release()
 		}
 	}
 	return true

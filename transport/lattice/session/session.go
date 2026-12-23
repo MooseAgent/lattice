@@ -23,8 +23,9 @@ import (
 const (
 	// first byte of a packet. top two bits clear: QUIC v1 never accepts it.
 	Kind     = 0x02
-	header   = 1 + 4 + 8
-	Overhead = header + 16
+	Header   = 1 + 4 + 8
+	Tag      = 16
+	Overhead = Header + Tag
 
 	// a key seals 2^24 packets. AES-GCM allows 2^28 of this size (RFC 9001, B.1).
 	rangeBits = 24
@@ -79,24 +80,26 @@ func Index(datagram []byte) (uint32, bool) {
 	return binary.BigEndian.Uint32(datagram[1:]), true
 }
 
-// Seal appends the datagram for an IP packet to dst.
-func (s *Session) Seal(dst, packet []byte) ([]byte, error) {
+// Seal turns room laid out as header | IP packet | tag into a datagram, in
+// place. The caller leaves the first Header and the last Tag bytes free.
+func (s *Session) Seal(datagram []byte) error {
 	counter := s.out.counter.Add(1) - 1
 	aead, err := s.out.key(counter >> rangeBits)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	start := len(dst)
-	dst = append(dst, Kind)
-	dst = binary.BigEndian.AppendUint32(dst, s.remote)
-	dst = binary.BigEndian.AppendUint64(dst, counter)
-	head := dst[start : start+header]
-	return aead.Seal(dst, head[1:], packet, head), nil
+	head, packet := datagram[:Header], datagram[Header:len(datagram)-Tag]
+	head[0] = Kind
+	binary.BigEndian.PutUint32(head[1:], s.remote)
+	binary.BigEndian.PutUint64(head[5:], counter)
+	aead.Seal(packet[:0], head[1:], packet, head)
+	return nil
 }
 
-// Open appends the IP packet of a datagram to dst. newest: no packet opened
-// before was sent later, so where this one came from is where the peer is.
-func (s *Session) Open(dst, datagram []byte) (packet []byte, newest bool, err error) {
+// Open decrypts a datagram in place and returns the IP packet within it.
+// newest: no packet opened before was sent later, so where this one came
+// from is where the peer is.
+func (s *Session) Open(datagram []byte) (packet []byte, newest bool, err error) {
 	if len(datagram) < Overhead {
 		return nil, false, errShort
 	}
@@ -105,8 +108,8 @@ func (s *Session) Open(dst, datagram []byte) (packet []byte, newest bool, err er
 	if err != nil {
 		return nil, false, err
 	}
-	head := datagram[:header]
-	packet, err = aead.Open(dst, head[1:], datagram[header:], head)
+	head, sealed := datagram[:Header], datagram[Header:]
+	packet, err = aead.Open(sealed[:0], head[1:], sealed, head)
 	if err != nil {
 		return nil, false, err
 	}

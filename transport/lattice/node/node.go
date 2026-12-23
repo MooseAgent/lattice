@@ -71,7 +71,7 @@ type Node struct {
 	routes atomic.Pointer[routeTable]
 
 	early      sync.Mutex
-	earlyQueue [][]byte
+	earlyQueue []*buf.Buffer
 	mapped     atomic.Bool
 	// address and exit ID from config: send before the netmap
 	fastStart bool

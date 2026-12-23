@@ -11,8 +11,8 @@ import (
 	"github.com/sagernet/sing-box/transport/lattice/punch"
 	"github.com/sagernet/sing-box/transport/lattice/session"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/tailscale/net/batching"
 )
 
 const (
@@ -86,41 +86,41 @@ func (t *tunnel) replaces(old *tunnel) bool {
 	return t.dialer.Compare(old.dialer) < 0
 }
 
-// sealing: room to seal one write's worth of packets side by side.
-type sealing struct {
-	slab      [batching.MaximumWriteBatchSize * directPacket]byte
-	datagrams [][]byte
+// sealable gives a packet the room a session needs around it. The stack
+// leaves that room; others may not.
+func sealable(packet *buf.Buffer) *buf.Buffer {
+	if packet.Start() >= session.Header && packet.FreeLen() >= session.Tag {
+		return packet
+	}
+	roomy := buf.NewSize(session.Header + packet.Len() + session.Tag)
+	roomy.Resize(session.Header, 0)
+	roomy.Write(packet.Bytes())
+	packet.Release()
+	return roomy
 }
 
-var sealings = sync.Pool{New: func() any { return new(sealing) }}
-
-// send seals IP packets, none over maxDirectIP, and writes them to the path
-// together.
-func (t *tunnel) send(packets [][]byte, now time.Time) bool {
-	room := sealings.Get().(*sealing)
-	defer sealings.Put(room)
-	v := t.via.Load()
-	t.sent.set(now)
-	for len(packets) > 0 {
-		n := min(len(packets), batching.MaximumWriteBatchSize)
-		room.datagrams = room.datagrams[:0]
-		for i, packet := range packets[:n] {
-			datagram, err := t.session.Seal(room.slab[i*directPacket:i*directPacket:(i+1)*directPacket], packet)
-			if err != nil {
-				return false
-			}
-			room.datagrams = append(room.datagrams, datagram)
-		}
-		if v.socket.write(room.datagrams, v) != nil {
+// send takes over IP packets, none over maxDirectIP, seals each where it
+// lies and writes them to the path together.
+func (t *tunnel) send(packets []*buf.Buffer, now time.Time) bool {
+	for i, packet := range packets {
+		packet = sealable(packet)
+		packets[i] = packet
+		packet.ExtendHeader(session.Header)
+		packet.Extend(session.Tag)
+		if t.session.Seal(packet.Bytes()) != nil {
+			buf.ReleaseMulti(packets)
 			return false
 		}
-		packets = packets[n:]
 	}
-	return true
+	v := t.via.Load()
+	t.sent.set(now)
+	return v.socket.write(packets, v) == nil
 }
 
-// an empty packet: says only that we are here
-var hail = [][]byte{nil}
+// hail sends an empty packet: it says only that we are here.
+func (t *tunnel) hail(now time.Time) {
+	t.send([]*buf.Buffer{buf.As(nil)}, now)
+}
 
 func (t *tunnel) strand(until time.Time) { t.stranded.CompareAndSwap(0, until.UnixNano()) }
 
@@ -200,19 +200,21 @@ func (n *Node) linger(t *tunnel) {
 	time.AfterFunc(lingerFor, func() { n.discard(t) })
 }
 
-// open takes a data packet off a direct socket, on that socket's reader.
-func (n *Node) open(s *socket, src netip.AddrPort, index uint32, datagram []byte, now time.Time) {
+// open takes over a data packet off a direct socket, on that socket's
+// reader, and decrypts it where it lies.
+func (n *Node) open(s *socket, src netip.AddrPort, index uint32, datagram *buf.Buffer, now time.Time) {
 	t := n.tunnels.get(index)
 	if t == nil {
+		datagram.Release()
 		return
 	}
-	buffer := n.buffer(len(datagram) - session.Overhead)
-	packet, newest, err := t.session.Open(buffer.FreeBytes()[:0], datagram)
+	packet, newest, err := t.session.Open(datagram.Bytes())
 	if err != nil {
-		buffer.Release()
+		datagram.Release()
 		return
 	}
-	buffer.Extend(len(packet))
+	datagram.Advance(session.Header)
+	datagram.Truncate(len(packet))
 	p := t.peer
 	if p.direct.Load() == t {
 		if v := t.via.Load(); newest && (v.socket != s || v.addr != src) {
@@ -226,13 +228,13 @@ func (n *Node) open(s *socket, src netip.AddrPort, index uint32, datagram []byte
 		}
 		p.heard(t, now)
 	}
-	if buffer.IsEmpty() {
-		buffer.Release()
+	if datagram.IsEmpty() {
+		datagram.Release()
 		return
 	}
 	p.touch(now)
 	if t.sent.due(now, heardDelay) {
-		t.send(hail, now)
+		t.hail(now)
 	}
-	n.receive(p, buffer, now)
+	n.receive(p, datagram, now)
 }

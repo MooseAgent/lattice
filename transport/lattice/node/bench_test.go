@@ -1,13 +1,13 @@
 package node
 
 import (
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/hub"
+	"github.com/sagernet/sing-box/transport/lattice/session"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 	"github.com/sagernet/sing/common/buf"
 )
@@ -32,10 +32,19 @@ func benchmarkPath(b *testing.B, direct bool) {
 	waitFor(b, "server in mesh", server.Ready)
 	laptop, _ := m.join("laptop", direct, "")
 	packet := udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), strings.Repeat("x", 1200))
-	// the stack hands over a few dozen packets at a time under load
-	batch := slices.Repeat([][]byte{packet}, 32)
+	// as the stack does under load: a few dozen packets at a time, each in a
+	// pooled buffer with room around it
+	batch := func(size int) []*buf.Buffer {
+		buffers := make([]*buf.Buffer, size)
+		for i := range buffers {
+			buffers[i] = buf.NewSize(session.Header + len(packet) + session.Tag)
+			buffers[i].Resize(session.Header, 0)
+			buffers[i].Write(packet)
+		}
+		return buffers
+	}
 	waitFor(b, "path", func() bool {
-		laptop.WritePackets(batch[:1])
+		laptop.WritePackets(batch(1))
 		p := laptop.peerByID(m.ids["server"])
 		return sink.packets.Load() > 0 && p != nil && (p.direct.Load() != nil) == direct
 	})
@@ -46,9 +55,9 @@ func benchmarkPath(b *testing.B, direct bool) {
 	sent := 0
 	for int(sink.packets.Load()-start) < b.N {
 		// pace on delivery: a queue that overflows drops
-		if sent-int(sink.packets.Load()-start) < 4*len(batch) {
-			laptop.WritePackets(batch)
-			sent += len(batch)
+		if sent-int(sink.packets.Load()-start) < 4*32 {
+			laptop.WritePackets(batch(32))
+			sent += 32
 		}
 	}
 	b.StopTimer()

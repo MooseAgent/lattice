@@ -19,6 +19,7 @@ import (
 	"github.com/sagernet/sing-box/service/oomkiller"
 	"github.com/sagernet/sing-box/transport/device"
 	"github.com/sagernet/sing-box/transport/lattice/node"
+	"github.com/sagernet/sing-box/transport/lattice/session"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
@@ -115,7 +116,10 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		InterfaceFinder: e.network.InterfaceFinder(),
 		NamePrefix:      "lattice",
 		MTU:             options.MTU,
-		Configuration:   device.Configuration{MTU: options.MTU, Address: options.Address},
+		// a direct path seals a packet where it lies
+		PacketFrontHeadroom: session.Header,
+		PacketRearHeadroom:  session.Tag,
+		Configuration:       device.Configuration{MTU: options.MTU, Address: options.Address},
 	}
 	nodeOptions := node.Options{
 		Context:    ctx,
@@ -213,20 +217,18 @@ func (e *ClientEndpoint) Headroom() int { return e.device.FrontHeadroom() }
 
 func (e *ClientEndpoint) DeliverPackets(packets []*buf.Buffer) {
 	err := e.device.WaitWriteInboundBuffers(packets)
-	buf.ReleaseMulti(packets)
 	if err != nil {
 		e.logger.Debug("deliver packets: ", err)
 	}
 }
 
 func (e *ClientEndpoint) writePacketBuffers(buffers []*buf.Buffer) error {
-	defer buf.ReleaseMulti(buffers)
-	e.node.WritePackets(common.Map(buffers, (*buf.Buffer).Bytes))
+	e.node.WritePackets(buffers)
 	return nil
 }
 
 func (e *ClientEndpoint) WritePackets(packets [][]byte) error {
-	e.node.WritePackets(packets)
+	e.node.WritePackets(common.Map(packets, buf.As))
 	return nil
 }
 

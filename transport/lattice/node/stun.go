@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"crypto/rand"
 	"net"
 	"net/netip"
 	"slices"
@@ -10,7 +11,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/punch"
-	"github.com/sagernet/tailscale/net/stun"
+	"github.com/sagernet/sing-tailscale/stun"
 )
 
 var defaultSTUNServers = []string{"stun.l.google.com:19302", "stun.cloudflare.com:3478"}
@@ -86,7 +87,8 @@ func (pu *puncher) sendSTUN() {
 		servers = defaultSTUNServers
 	}
 	for _, target := range pu.resolveSTUN(servers) {
-		tx := stun.NewTxID()
+		var tx [12]byte
+		rand.Read(tx[:])
 		now := time.Now()
 		pu.access.Lock()
 		for id, r := range pu.stunPending {

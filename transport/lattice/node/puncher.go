@@ -11,8 +11,9 @@ import (
 	"github.com/sagernet/sing-box/transport/lattice/punch"
 	"github.com/sagernet/sing-box/transport/lattice/session"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing-tailscale/stun"
+	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/tailscale/net/stun"
 )
 
 const candidateInterval = time.Minute
@@ -34,7 +35,7 @@ type puncher struct {
 	nextSocket  punch.SocketID
 	byShort     map[uint32]*peer
 	stunServers []string
-	stunPending map[stun.TxID]stunRequest
+	stunPending map[[12]byte]stunRequest
 	observed    map[netip.AddrPort]netip.AddrPort
 	remotes     map[uint32]wire.Endpoints
 	proven      map[uint32]uint64
@@ -67,7 +68,7 @@ func newPuncher(n *Node, options Options) (*puncher, error) {
 		refresh:     make(chan struct{}, 1),
 		sockets:     make(map[punch.SocketID]*socket),
 		byShort:     make(map[uint32]*peer),
-		stunPending: make(map[stun.TxID]stunRequest),
+		stunPending: make(map[[12]byte]stunRequest),
 		observed:    make(map[netip.AddrPort]netip.AddrPort),
 		remotes:     make(map[uint32]wire.Endpoints),
 		proven:      make(map[uint32]uint64),
@@ -160,7 +161,7 @@ func (pu *puncher) openSocketLocked(port uint16) (*socket, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := newSocket(pu.nextSocket, conn)
+	s := newSocket(pu.nextSocket, conn, n.handler.Headroom())
 	pu.nextSocket++
 	listener, err := s.transport.Listen(n.serverTLS, quicConfig())
 	if err != nil {
@@ -191,13 +192,17 @@ func addrPortOf(addr net.Addr) netip.AddrPort {
 // probes to the puncher, the rest to QUIC.
 func (pu *puncher) readLoop(s *socket) {
 	n := pu.node
-	err := s.read(func(src netip.AddrPort, b []byte, now time.Time) {
+	err := s.read(func(src netip.AddrPort, datagram *buf.Buffer, now time.Time) {
+		b := datagram.Bytes()
 		if index, ok := session.Index(b); ok {
-			n.open(s, src, index, b, now)
+			n.open(s, src, index, datagram, now)
 		} else if stun.Is(b) {
 			pu.stunReply(s.id, src, b)
-		} else if !punch.MaybeProbe(b) || !pu.probe(s, src, b, now) {
-			s.quic.offer(src, b)
+			datagram.Release()
+		} else if punch.MaybeProbe(b) && pu.probe(s, src, b, now) {
+			datagram.Release()
+		} else {
+			s.quic.offer(src, datagram)
 		}
 	})
 	pu.access.Lock()

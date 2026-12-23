@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-tailscale/stun"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
-	"github.com/sagernet/tailscale/net/stun"
 )
 
 // The test binary doubles as the helper processes that run inside namespaces.

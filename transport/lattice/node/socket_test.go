@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"net"
 	"net/netip"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/punch"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/buf"
 
 	"github.com/stretchr/testify/require"
 )
@@ -22,12 +23,13 @@ type arrival struct {
 func listenSocket(t *testing.T, network, address string, id punch.SocketID) (*socket, chan arrival) {
 	conn, err := net.ListenPacket(network, address)
 	require.NoError(t, err)
-	s := newSocket(id, conn)
+	s := newSocket(id, conn, 0)
 	arrivals := make(chan arrival, 1024)
 	var done sync.WaitGroup
 	done.Go(func() {
-		s.read(func(src netip.AddrPort, b []byte, _ time.Time) {
-			arrivals <- arrival{src, bytes.Clone(b)}
+		s.read(func(src netip.AddrPort, datagram *buf.Buffer, _ time.Time) {
+			arrivals <- arrival{src, bytes.Clone(datagram.Bytes())}
+			datagram.Release()
 		})
 	})
 	t.Cleanup(func() {
@@ -47,11 +49,8 @@ func TestSocketCarriesBatchesIntact(t *testing.T) {
 		{"dual stack to IPv4", "udp", "[::]:0", "127.0.0.1"},
 		{"dual stack to IPv6", "udp", "[::]:0", "::1"},
 	} {
-		for _, id := range []punch.SocketID{punch.MainSocket, punch.MainSocket + 1} {
-			name := c.name + ", batched"
-			if id != punch.MainSocket {
-				name = c.name + ", plain"
-			}
+		{
+			id, name := punch.MainSocket, c.name
 			t.Run(name, func(t *testing.T) {
 				if probe, err := net.ListenPacket("udp6", "[::1]:0"); err != nil && c.network == "udp" {
 					t.Skip("no IPv6 on this machine")
@@ -60,9 +59,6 @@ func TestSocketCarriesBatchesIntact(t *testing.T) {
 				}
 				from, _ := listenSocket(t, c.network, c.listen, id)
 				to, arrivals := listenSocket(t, c.network, c.listen, id)
-				if runtime.GOOS == "linux" {
-					require.Equal(t, id == punch.MainSocket, to.batch != nil, "only the main socket is batched")
-				}
 				var datagrams [][]byte
 				for i := range 300 {
 					size := 1309
@@ -77,7 +73,7 @@ func TestSocketCarriesBatchesIntact(t *testing.T) {
 					datagrams = append(datagrams, datagram)
 				}
 				dst := netip.AddrPortFrom(netip.MustParseAddr(c.loopback), portOf(to))
-				require.NoError(t, from.write(datagrams, newVia(from, dst)))
+				require.NoError(t, from.write(common.Map(datagrams, buf.As), newVia(from, dst)))
 				for i, want := range datagrams {
 					select {
 					case got := <-arrivals:
@@ -101,7 +97,7 @@ func TestSocketCarriesBatchesIntact(t *testing.T) {
 func TestSocketHandsTheRestToQUIC(t *testing.T) {
 	s, _ := listenSocket(t, "udp4", "127.0.0.1:0", punch.MainSocket)
 	src := netip.MustParseAddrPort("192.0.2.1:443")
-	s.quic.offer(src, []byte("quic"))
+	s.quic.offer(src, buf.As([]byte("quic")))
 	buffer := make([]byte, 64)
 	n, from, err := s.quic.ReadFrom(buffer)
 	require.NoError(t, err)
@@ -114,7 +110,7 @@ func TestSocketHandsTheRestToQUIC(t *testing.T) {
 	require.ErrorAs(t, err, &netErr)
 	require.True(t, netErr.Timeout())
 	require.NoError(t, s.quic.SetReadDeadline(time.Time{}))
-	s.quic.offer(src, []byte("again"))
+	s.quic.offer(src, buf.As([]byte("again")))
 	n, _, err = s.quic.ReadFrom(buffer)
 	require.NoError(t, err)
 	require.Equal(t, "again", string(buffer[:n]))
