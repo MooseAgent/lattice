@@ -293,6 +293,59 @@ func TestSessionOutlivesRebind(t *testing.T) {
 	}
 }
 
+func freePort(t *testing.T) uint16 {
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	return uint16(conn.LocalAddr().(*net.UDPAddr).Port)
+}
+
+// a node with a fixed port reopens its socket and redials from the address
+// its old connection had. The peer cannot see that the old one is gone, and
+// made it itself: only the age of that connection tells this from a crossed
+// dial.
+func TestRedialFromTheSameAddressReplacesAnOldTunnel(t *testing.T) {
+	m := newMesh(t, map[string]hub.Client{
+		"laptop": {Address: host("100.100.0.1/32"), Tags: []string{"human"}},
+		"server": {Address: host("100.100.0.2/32"), Tags: []string{"machine"}},
+	}, []hub.Rule{{From: []string{"human"}, To: []string{"machine"}}})
+	nodes := make(map[wire.ID]*Node)
+	for _, name := range []string{"server", "laptop"} {
+		port := freePort(t)
+		nodes[m.ids[name]], _ = m.joinWith(name, true, "", nil, func(o *Options) { o.ListenPort = port })
+		waitFor(t, name+" in mesh", nodes[m.ids[name]].Ready)
+	}
+	laptop, server := nodes[m.ids["laptop"]], nodes[m.ids["server"]]
+	waitFor(t, "direct tunnel on both sides", func() bool {
+		laptop.WritePackets(packets(udpPacket(ap("100.100.0.1:5000"), ap("100.100.0.2:53"), "keepalive")))
+		p, q := laptop.peerByID(m.ids["server"]), server.peerByID(m.ids["laptop"])
+		return p != nil && q != nil && p.direct.Load() != nil && q.direct.Load() != nil
+	})
+	old := server.peerByID(m.ids["laptop"]).direct.Load()
+	stays := nodes[old.dialer]
+	moves := laptop
+	if stays == laptop {
+		moves = server
+	}
+	p := stays.peerByID(moves.id)
+	p.access.Lock()
+	kept := p.direct.Load()
+	kept.born = kept.born.Add(-dialTimeout)
+	p.access.Unlock()
+
+	moves.Rebind()
+	started := time.Now()
+	waitFor(t, "the redial to replace the old tunnel", func() bool {
+		now := p.direct.Load()
+		return now != nil && now != kept && now.dialer == moves.id
+	})
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("redial took %v", elapsed)
+	}
+}
+
 // traffic one way only: the receiver's answers keep the sender from doubting
 // the path, and from paying for a copy by relay.
 func TestOneWayTrafficKeepsThePathTrusted(t *testing.T) {

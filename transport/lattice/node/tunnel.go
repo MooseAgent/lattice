@@ -45,6 +45,7 @@ type tunnel struct {
 	conn    *quic.Conn
 	session *session.Session
 	dialer  wire.ID
+	born    time.Time
 	via     atomic.Pointer[via]
 	sent    stamp
 	// when a tunnel without a connection ends, in Unix nanoseconds
@@ -58,7 +59,7 @@ func (n *Node) newTunnel(p *peer, conn *quic.Conn, dialer wire.ID, s *socket, ad
 	if err != nil {
 		return nil, err
 	}
-	t := &tunnel{peer: p, conn: conn, session: keys, dialer: dialer}
+	t := &tunnel{peer: p, conn: conn, session: keys, dialer: dialer, born: time.Now()}
 	t.via.Store(newVia(s, addr))
 	if !n.tunnels.add(t) {
 		return nil, E.New("session index already in use")
@@ -75,15 +76,15 @@ func (t *tunnel) on(path punch.Path) bool {
 	return v.socket.id == path.Socket && v.addr == path.Addr
 }
 
-// The peer redialed, or its connection comes from another address than the
-// old one: the old connection is gone, whatever it still looks like here.
-// Else two dials crossed, and the lower ID's wins so both ends agree.
+// A peer dials when it has no tunnel, so its new connection replaces the old
+// one, whatever that still looks like here. The exception is two dials that
+// crossed: one from each end, between the same addresses, made within the
+// time a dial may take. Then the lower ID's wins, so both ends agree.
 func (t *tunnel) replaces(old *tunnel) bool {
-	if old == nil || !old.alive() || t.dialer == old.dialer ||
-		addrPortOf(t.conn.RemoteAddr()) != addrPortOf(old.conn.RemoteAddr()) {
-		return true
-	}
-	return t.dialer.Compare(old.dialer) < 0
+	crossed := old != nil && old.alive() && t.dialer != old.dialer &&
+		addrPortOf(t.conn.RemoteAddr()) == addrPortOf(old.conn.RemoteAddr()) &&
+		t.born.Sub(old.born) < dialTimeout
+	return !crossed || t.dialer.Compare(old.dialer) < 0
 }
 
 // sealable gives a packet the room a session needs around it. The stack
