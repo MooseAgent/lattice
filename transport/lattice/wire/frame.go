@@ -76,6 +76,25 @@ func ReadFrame(r *bufio.Reader, limit int) (Frame, error) {
 	return Frame{Type: FrameType(t), Body: body, Raw: raw, Arrived: buffered < raw.Len()}, nil
 }
 
+// RelayHeadroom: room in front of an IP packet for the frame that relays it.
+const RelayHeadroom = 1 + 3 + len(ID{})
+
+// Addressed takes over a buffer holding a payload and returns its frame for
+// a peer: the same buffer where it has RelayHeadroom in front, a new one
+// where it has not.
+func Addressed(t FrameType, to ID, payload *buf.Buffer) *buf.Buffer {
+	var room [frameHeader]byte
+	head := binary.AppendUvarint(append(room[:0], byte(t)), uint64(len(to)+payload.Len()))
+	if payload.Start() < len(head)+len(to) {
+		frame := NewFrame(t, to[:], payload.Bytes())
+		payload.Release()
+		return frame
+	}
+	copy(payload.ExtendHeader(len(to)), to[:])
+	copy(payload.ExtendHeader(len(head)), head)
+	return payload
+}
+
 // NewFrame encodes a frame into a pooled buffer, for a queue that releases it.
 func NewFrame(t FrameType, parts ...[]byte) *buf.Buffer {
 	n := 0

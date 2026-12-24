@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/punch"
+	"github.com/sagernet/sing/common/buf"
 
 	"lukechampine.com/blake3"
 )
@@ -108,6 +109,29 @@ func TestHelloIsHeldToTheHubsClock(t *testing.T) {
 				t.Errorf("hello at %d read at %+v: %v", base.Unix(), offset, err)
 			}
 		}
+	}
+}
+
+// a payload becomes its frame where it lies, if it has the room in front
+func TestAddressedFramesInPlace(t *testing.T) {
+	id, payload := NewID(), bytes.Repeat([]byte{7}, 1280)
+	want := AppendFrame(nil, FrameRelay, id[:], payload)
+	for _, headroom := range []int{RelayHeadroom, RelayHeadroom - 1, 13, 0} {
+		buffer := buf.NewSize(headroom + len(payload))
+		buffer.Resize(headroom, 0)
+		buffer.Write(payload)
+		frame := Addressed(FrameRelay, id, buffer)
+		if !bytes.Equal(frame.Bytes(), want) {
+			t.Fatalf("headroom %d: frame differs", headroom)
+		}
+		if inPlace := frame == buffer; inPlace != (headroom >= len(want)-len(payload)) {
+			t.Fatalf("headroom %d: in place %v", headroom, inPlace)
+		}
+		frame.Release()
+	}
+	// the longest payload a client may relay fits the headroom
+	if n := len(AppendFrame(nil, FrameRelay, make([]byte, MaxClientFrame))) - (MaxClientFrame - len(id)); n > RelayHeadroom {
+		t.Fatalf("header of %d bytes", n)
 	}
 }
 

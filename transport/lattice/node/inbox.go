@@ -32,9 +32,14 @@ func newInbox() *inbox {
 	}
 }
 
-func (i *inbox) push(packet *buf.Buffer, now time.Time) {
+func (i *inbox) push(packets []*buf.Buffer, now time.Time) {
+	if len(packets) == 0 {
+		return
+	}
 	i.access.Lock()
-	i.packets.Push(packet, packet.Len(), now)
+	for _, packet := range packets {
+		i.packets.Push(packet, packet.Len(), now)
+	}
 	i.access.Unlock()
 	select {
 	case i.ready <- struct{}{}:

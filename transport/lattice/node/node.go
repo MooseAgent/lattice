@@ -59,7 +59,7 @@ type Node struct {
 	exit      string
 	flows     *flowTable
 	// the hub reader's
-	relayed verdict
+	relayed intake
 	inbox   *inbox
 	tunnels *tunnelTable
 	hub     *hubLink

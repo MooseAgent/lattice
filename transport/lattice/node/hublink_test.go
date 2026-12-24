@@ -11,17 +11,18 @@ import (
 
 	"github.com/sagernet/sing-box/transport/lattice/outbox"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing/common/buf"
 
 	"github.com/stretchr/testify/require"
 )
 
 type nopHandler struct{ connected chan struct{} }
 
-func (nopHandler) hubNetmap(wire.Netmap)               {}
-func (nopHandler) hubRelay(wire.ID, []byte, time.Time) {}
-func (nopHandler) hubSignal(wire.ID, []byte)           {}
-func (nopHandler) hubEndpoints(wire.ID, []byte)        {}
-func (h nopHandler) hubConnected()                     { h.connected <- struct{}{} }
+func (nopHandler) hubNetmap(wire.Netmap)                               {}
+func (nopHandler) hubRelay(_ wire.ID, packet *buf.Buffer, _ time.Time) { packet.Release() }
+func (nopHandler) hubSignal(wire.ID, []byte)                           {}
+func (nopHandler) hubEndpoints(wire.ID, []byte)                        {}
+func (h nopHandler) hubConnected()                                     { h.connected <- struct{}{} }
 
 // fakeHub hands out pipe ends and reports what each session wrote.
 type fakeHub struct {
@@ -115,7 +116,7 @@ func TestHubKeepsFreshFramesAcrossReconnect(t *testing.T) {
 	conn.Close()
 	var peer wire.ID
 	h.out.Data(wire.NewFrame(wire.FrameRelay, peer[:], relayTo(1)), time.Now().Add(-2*outbox.MaxDataAge))
-	h.sendRelay(peer, relayTo(2), time.Now())
+	h.sendRelay(wire.NewFrame(wire.FrameRelay, peer[:], relayTo(2)), time.Now())
 	h.reset()
 	frame := receive(t, f.frames, 2*time.Second)
 	_, payload, err := wire.SplitAddressed(frame.Body)
@@ -132,7 +133,7 @@ func TestHubControlPassesQueuedData(t *testing.T) {
 	var peer wire.ID
 	now := time.Now()
 	for range 500 {
-		h.sendRelay(peer, relayTo(1), now)
+		h.sendRelay(wire.NewFrame(wire.FrameRelay, peer[:], relayTo(1)), now)
 	}
 	h.sendSignal(peer, []byte("signal"))
 	h.sendEndpoints([]byte("endpoints"))
@@ -148,7 +149,7 @@ func TestHubSilentPathReconnects(t *testing.T) {
 	receive(t, handler.connected, time.Second)
 	started := time.Now()
 	var peer wire.ID
-	h.sendRelay(peer, relayTo(1), time.Now())
+	h.sendRelay(wire.NewFrame(wire.FrameRelay, peer[:], relayTo(1)), time.Now())
 	receive(t, f.conns, 5*time.Second)
 	// young session, so the redial waits one backoff step
 	elapsed := time.Since(started)
@@ -168,14 +169,14 @@ func TestHubStandbyTakesOver(t *testing.T) {
 	f.deaf.Store(1)
 	started := time.Now()
 	var peer wire.ID
-	h.sendRelay(peer, relayTo(1), time.Now())
+	h.sendRelay(wire.NewFrame(wire.FrameRelay, peer[:], relayTo(1)), time.Now())
 	receive(t, f.frames, time.Second)
 	receive(t, f.conns, 2*time.Second)
 	receive(t, handler.connected, time.Second)
 	elapsed := time.Since(started)
 	require.Greater(t, elapsed, hubStandbyMin-50*time.Millisecond)
 	require.Less(t, elapsed, hubSilenceMin)
-	h.sendRelay(peer, relayTo(2), time.Now())
+	h.sendRelay(wire.NewFrame(wire.FrameRelay, peer[:], relayTo(2)), time.Now())
 	_, payload, err := wire.SplitAddressed(receive(t, f.frames, time.Second).Body)
 	require.NoError(t, err)
 	require.Equal(t, relayTo(2), payload)

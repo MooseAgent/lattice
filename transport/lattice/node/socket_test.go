@@ -30,7 +30,7 @@ func listenSocket(t *testing.T, network, address string, id punch.SocketID) (*so
 		s.read(func(src netip.AddrPort, datagram *buf.Buffer, _ time.Time) {
 			arrivals <- arrival{src, bytes.Clone(datagram.Bytes())}
 			datagram.Release()
-		})
+		}, func(time.Time) {})
 	})
 	t.Cleanup(func() {
 		s.close()

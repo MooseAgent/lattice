@@ -234,5 +234,5 @@ func (n *Node) open(s *socket, src netip.AddrPort, index uint32, datagram *buf.B
 	if t.sent.due(now, heardDelay) {
 		t.hail(now)
 	}
-	n.receive(p, datagram, now, &s.judged)
+	n.receive(p, datagram, now, &s.intake)
 }

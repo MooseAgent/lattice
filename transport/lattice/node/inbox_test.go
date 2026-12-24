@@ -12,9 +12,11 @@ import (
 func TestInboxHandsOverBatchesInOrder(t *testing.T) {
 	now := time.Now()
 	in := newInbox()
+	var read []*buf.Buffer
 	for i := range inboxBatch + 3 {
-		in.push(buf.As([]byte{byte(i)}), now)
+		read = append(read, buf.As([]byte{byte(i)}))
 	}
+	in.push(read, now)
 	first := in.take(nil, now)
 	require.Len(t, first, inboxBatch)
 	rest := in.take(first[:0], now)
@@ -26,8 +28,8 @@ func TestInboxHandsOverBatchesInOrder(t *testing.T) {
 func TestInboxDropsWhatWaitedTooLong(t *testing.T) {
 	now := time.Now()
 	in := newInbox()
-	in.push(buf.As([]byte{1}), now.Add(-2*maxInboxAge))
-	in.push(buf.As([]byte{2}), now)
+	in.push([]*buf.Buffer{buf.As([]byte{1})}, now.Add(-2*maxInboxAge))
+	in.push([]*buf.Buffer{buf.As([]byte{2})}, now)
 	fresh := in.take(nil, now)
 	require.Len(t, fresh, 1)
 	require.Equal(t, []byte{2}, fresh[0].Bytes())

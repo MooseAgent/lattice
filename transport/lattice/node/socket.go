@@ -42,7 +42,7 @@ type socket struct {
 	// smaller of the receive and send buffers the kernel granted
 	buffer int
 	// the reader's
-	judged    verdict
+	intake    intake
 	quic      *quicConn
 	transport *quic.Transport
 }
@@ -77,8 +77,12 @@ func (s *socket) close() {
 }
 
 // read hands every datagram, and its buffer, to handle until the socket
-// closes or fails.
-func (s *socket) read(handle func(src netip.AddrPort, datagram *buf.Buffer, now time.Time)) error {
+// closes or fails, and calls after once for the datagrams of each read.
+func (s *socket) read(handle func(src netip.AddrPort, datagram *buf.Buffer, now time.Time), after func(now time.Time)) error {
+	var (
+		raw M.Socksaddr
+		src netip.AddrPort
+	)
 	for failures := 0; ; {
 		datagrams, sources, err := s.udp.ReadPackets()
 		switch {
@@ -86,8 +90,13 @@ func (s *socket) read(handle func(src netip.AddrPort, datagram *buf.Buffer, now 
 			failures = 0
 			now := time.Now()
 			for i, datagram := range datagrams {
-				handle(sources[i].Unwrap().AddrPort(), datagram, now)
+				// a read is mostly one peer's
+				if sources[i] != raw {
+					raw, src = sources[i], sources[i].Unwrap().AddrPort()
+				}
+				handle(src, datagram, now)
 			}
+			after(now)
 		case s.udp.Closed() || errors.Is(err, net.ErrClosed):
 			return err
 		default:

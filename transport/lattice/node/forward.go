@@ -88,21 +88,20 @@ func (n *Node) flushEarly() {
 	}
 }
 
-// buffer makes room for an IP packet the way the handler wants it.
-func (n *Node) buffer(size int) *buf.Buffer {
-	headroom := n.handler.Headroom()
-	buffer := buf.NewSize(headroom + size)
-	buffer.Resize(headroom, 0)
-	return buffer
-}
-
-// receive takes over an IP packet a peer sent: to the stack, if the peer may send it.
-func (n *Node) receive(p *peer, packet *buf.Buffer, now time.Time, last *verdict) {
-	if n.admits(p, packet.Bytes(), now, last) {
-		n.inbox.push(packet, now)
+// receive takes over an IP packet a peer sent: for the stack, if the peer may send it.
+func (n *Node) receive(p *peer, packet *buf.Buffer, now time.Time, in *intake) {
+	if n.admits(p, packet.Bytes(), now, &in.judged) {
+		in.packets = append(in.packets, packet)
 	} else {
 		packet.Release()
 	}
+}
+
+// deliver hands what a reader gathered to the stack.
+func (n *Node) deliver(in *intake, now time.Time) {
+	n.inbox.push(in.packets, now)
+	clear(in.packets)
+	in.packets = in.packets[:0]
 }
 
 func (n *Node) admits(p *peer, packet []byte, now time.Time, last *verdict) bool {
@@ -133,11 +132,14 @@ func (n *Node) admitsFlow(p *peer, flow flowKey, now time.Time) bool {
 	return n.flows.replyTo(flow, p.id, now)
 }
 
-func (n *Node) hubRelay(from wire.ID, packet []byte, now time.Time) {
-	if p := n.peerByID(from); p != nil {
-		p.touch(now)
-		buffer := n.buffer(len(packet))
-		buffer.Write(packet)
-		n.receive(p, buffer, now, &n.relayed)
+// hubRelay takes over a relayed IP packet, in the buffer its frame came in.
+func (n *Node) hubRelay(from wire.ID, packet *buf.Buffer, now time.Time) {
+	p := n.peerByID(from)
+	if p == nil {
+		packet.Release()
+		return
 	}
+	p.touch(now)
+	n.receive(p, packet, now, &n.relayed)
+	n.deliver(&n.relayed, now)
 }

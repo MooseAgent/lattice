@@ -67,11 +67,12 @@ func (p *peer) touch(now time.Time) {
 
 // send takes over IP packets for this peer: direct if there is a tunnel and
 // they fit, by relay if not, both ways while the tunnel is suspect. A packet
-// is sealed where it lies, so its copy for the relay is made first.
+// goes by relay in its own buffer. One that goes both ways is sealed where
+// it lies, so its copy for the relay is made first.
 func (p *peer) send(packets []*buf.Buffer, now time.Time) {
 	p.touch(now)
 	t := p.direct.Load()
-	hedge := t == nil || p.suspect.Load()
+	suspect := p.suspect.Load()
 	direct := packets[:0]
 	for _, packet := range packets {
 		large := packet.Len() > maxDirectIP
@@ -79,14 +80,14 @@ func (p *peer) send(packets []*buf.Buffer, now time.Time) {
 			p.node.logger.Warn("a ", packet.Len(), "-byte packet to ", p.name(), " is larger than a direct path carries (",
 				maxDirectIP, " bytes); packets of this size go by relay. Set mtu to ", maxDirectIP, " or less to keep them direct")
 		}
-		if hedge || large {
-			p.node.hub.sendRelay(p.id, packet.Bytes(), now)
-		}
 		if t == nil || large {
-			packet.Release()
-		} else {
-			direct = append(direct, packet)
+			p.node.hub.sendRelay(wire.Addressed(wire.FrameRelay, p.id, packet), now)
+			continue
 		}
+		if suspect {
+			p.node.hub.sendRelay(wire.NewFrame(wire.FrameRelay, p.id[:], packet.Bytes()), now)
+		}
+		direct = append(direct, packet)
 	}
 	if len(direct) == 0 {
 		return

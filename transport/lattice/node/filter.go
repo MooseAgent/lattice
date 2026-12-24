@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing/common/buf"
 )
 
 const (
@@ -23,6 +24,13 @@ type verdict struct {
 	// outbound: where the flow goes, nil if nowhere. inbound: who sent it.
 	peer *peer
 	ok   bool
+}
+
+// intake: what one reader accepts for the local stack. It gathers the
+// packets of one read, and they go to the inbox together.
+type intake struct {
+	judged  verdict
+	packets []*buf.Buffer
 }
 
 type flow struct {

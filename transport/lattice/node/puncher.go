@@ -211,7 +211,7 @@ func (pu *puncher) readLoop(s *socket) {
 		} else {
 			s.quic.offer(src, datagram)
 		}
-	})
+	}, func(now time.Time) { n.deliver(&s.intake, now) })
 	pu.access.Lock()
 	defer pu.access.Unlock()
 	if !pu.closed && pu.sockets[s.id] == s {

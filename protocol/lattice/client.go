@@ -116,8 +116,8 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		InterfaceFinder: e.network.InterfaceFinder(),
 		NamePrefix:      "lattice",
 		MTU:             options.MTU,
-		// a direct path seals a packet where it lies
-		PacketFrontHeadroom: session.Header,
+		// a packet is sealed or framed where it lies
+		PacketFrontHeadroom: max(session.Header, wire.RelayHeadroom),
 		PacketRearHeadroom:  session.Tag,
 		Configuration:       device.Configuration{MTU: options.MTU, Address: options.Address},
 	}

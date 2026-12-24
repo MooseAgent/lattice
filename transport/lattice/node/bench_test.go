@@ -66,8 +66,8 @@ func benchmarkPath(b *testing.B, direct bool) {
 	batch := func(size int) []*buf.Buffer {
 		buffers := make([]*buf.Buffer, size)
 		for i := range buffers {
-			buffers[i] = buf.NewSize(session.Header + len(packet) + session.Tag)
-			buffers[i].Resize(session.Header, 0)
+			buffers[i] = buf.NewSize(wire.RelayHeadroom + len(packet) + session.Tag)
+			buffers[i].Resize(wire.RelayHeadroom, 0)
 			buffers[i].Write(packet)
 		}
 		return buffers

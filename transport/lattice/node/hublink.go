@@ -13,6 +13,7 @@ import (
 
 	"github.com/sagernet/sing-box/transport/lattice/outbox"
 	"github.com/sagernet/sing-box/transport/lattice/wire"
+	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -28,7 +29,7 @@ const (
 
 type hubHandler interface {
 	hubNetmap(m wire.Netmap)
-	hubRelay(from wire.ID, payload []byte, now time.Time)
+	hubRelay(from wire.ID, packet *buf.Buffer, now time.Time)
 	hubSignal(from wire.ID, payload []byte)
 	hubEndpoints(from wire.ID, body []byte)
 	hubConnected()
@@ -77,8 +78,9 @@ func (h *hubLink) reset() {
 	}
 }
 
-func (h *hubLink) sendRelay(to wire.ID, payload []byte, now time.Time) {
-	h.out.Data(wire.NewFrame(wire.FrameRelay, to[:], payload), now)
+// sendRelay takes over a relay frame.
+func (h *hubLink) sendRelay(frame *buf.Buffer, now time.Time) {
+	h.out.Data(frame, now)
 }
 
 func (h *hubLink) sendEndpoints(body []byte) {
@@ -211,16 +213,25 @@ func (h *hubLink) readLoop(conn net.Conn) error {
 			h.owed.settle()
 			h.heard.Store(true)
 		}
-		err = h.handle(frame, now)
-		frame.Raw.Release()
-		if err != nil {
+		if err = h.handle(frame, now); err != nil {
 			return err
 		}
 	}
 }
 
-// handle reads a frame; the frame is gone when it returns.
+// handle takes over a frame. A relayed packet goes on in the frame's buffer.
 func (h *hubLink) handle(frame wire.Frame, now time.Time) error {
+	if frame.Type == wire.FrameRelay {
+		from, payload, err := wire.SplitAddressed(frame.Body)
+		if err != nil {
+			frame.Raw.Release()
+			return nil
+		}
+		frame.Raw.Advance(frame.Raw.Len() - len(payload))
+		h.handler.hubRelay(from, frame.Raw, now)
+		return nil
+	}
+	defer frame.Raw.Release()
 	switch frame.Type {
 	case wire.FrameReject:
 		return rejectError(frame.Body)
@@ -230,10 +241,6 @@ func (h *hubLink) handle(frame wire.Frame, now time.Time) error {
 			return E.Cause(err, "decode netmap")
 		}
 		h.handler.hubNetmap(m)
-	case wire.FrameRelay:
-		if from, payload, err := wire.SplitAddressed(frame.Body); err == nil {
-			h.handler.hubRelay(from, payload, now)
-		}
 	case wire.FrameSignal:
 		if from, payload, err := wire.SplitAddressed(frame.Body); err == nil {
 			h.handler.hubSignal(from, payload)
